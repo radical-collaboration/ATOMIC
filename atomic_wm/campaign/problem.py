@@ -22,8 +22,8 @@ from typing import Any, Callable, Dict, Optional
 from atomic_wm.workload        import gb_frame
 from atomic_wm.workload.frames import synthetic_submit_body
 
-# the frame file name of a grain-boundary step (docs/gb_frames.md)
-GB_PATTERN = 'dump.{step}.cfg'
+# the frame file name of a grain-boundary step, as in the demo frame set
+GB_PATTERN = 'dump.gbstep1.{step}.cfg'
 
 
 class ProblemError(ValueError):
