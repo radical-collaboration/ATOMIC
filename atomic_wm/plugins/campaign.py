@@ -614,6 +614,7 @@ class PluginAtomicCampaign(Plugin):
             self._persist()
 
         self.add_route_post('campaigns/{sid}',        self._route_submit)
+        self.add_route_post('problems/{sid}',         self._route_problem)
         self.add_route_get ('campaigns/{sid}',        self._route_list)
         self.add_route_get ('campaign/{sid}/{cid}',   self._route_campaign)
         self.add_route_get ('results/{sid}/{cid}',    self._route_results)
@@ -772,7 +773,29 @@ class PluginAtomicCampaign(Plugin):
         """
 
         await self._session(request)
-        body = await self._body(request)
+        return await self._submit(await self._body(request))
+
+    async def _route_problem(self, request: Request) -> dict:
+        """``POST problems/{sid}`` -- solve a science problem.
+
+        Body: ``{"problem": <kind>, ...}`` (see
+        :mod:`atomic_wm.campaign.problem`).  The Campaign Manager translates
+        it into a campaign submit body and submits that as
+        ``campaigns/{sid}`` would; the answer is the same campaign brief.
+        400 for an unknown kind or a bad problem.
+        """
+
+        from atomic_wm.campaign.problem import ProblemError, campaign_body
+
+        await self._session(request)
+        try:
+            body = campaign_body(await self._body(request))
+        except ProblemError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return await self._submit(body)
+
+    async def _submit(self, body: Dict[str, Any]) -> dict:
+        """Plan and start the campaign of the submit *body*."""
 
         workflow = body.get('workflow')
         if workflow is None:

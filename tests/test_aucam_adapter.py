@@ -834,6 +834,35 @@ class TestPluginRoute:
         for wf in camp['workflows']:
             assert wf['state'] == 'CANCELED'
 
+    def test_a_problem_gives_the_campaign_of_its_spec(self, tmp_path,
+                                                      plugin_clients):
+        # POST problems/ is POST campaigns/ with the body the CM builds
+        from atomic_wm.campaign.problem import campaign_body
+
+        NS, _make_plugin = plugin_clients.NS, plugin_clients._make_plugin
+        _request = plugin_clients._request
+        _wait_terminal = plugin_clients._wait_terminal
+
+        fed = TimedFederation(tmp_path, slow=lambda t, n: 50.0)
+        _, plugin = _make_plugin(tmp_path, fed=fed)
+        client  = _request(plugin)
+        problem = {'problem': 'synthetic_steering', 'frames': 4,
+                   'goal_frames': 2, 'name': 'steer'}
+        camps = []
+        for route, body in (('problems', problem),
+                            ('campaigns', campaign_body(problem))):
+            resp = client.post('%s/%s/default' % (NS, route), json=body)
+            assert resp.status_code == 200, resp.text
+            cid = resp.json()['campaign_id']
+            client.post('%s/cancel/default/%s' % (NS, cid))
+            camps.append(_wait_terminal(client, cid, timeout=30.0))
+
+        by_problem, by_spec = camps
+        assert by_problem['campaign_id'] != by_spec['campaign_id']
+        for key in ('name', 'planner', 'aucam'):
+            assert by_problem[key] == by_spec[key], key
+        assert by_problem['aucam']['goal_good_frames'] == 2
+
     def test_bad_aucam_request_is_400(self, tmp_path, plugin_clients):
         NS, _make_plugin = plugin_clients.NS, plugin_clients._make_plugin
         _request = plugin_clients._request

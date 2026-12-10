@@ -572,6 +572,8 @@ def test_campaign_routes_use_the_default_sid(broker):
              '/broker/atomic_campaign/campaigns/default'),
             (lambda: c.campaigns(),
              '/broker/atomic_campaign/campaigns/default'),
+            (lambda: c.problem_submit({'problem': 'gb_transition'}),
+             '/broker/atomic_campaign/problems/default'),
             (lambda: c.campaign('cid'),
              '/broker/atomic_campaign/campaign/default/cid'),
             (lambda: c.campaign_results('cid'),

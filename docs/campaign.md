@@ -61,6 +61,7 @@ persistent — never register your own campaign session).
 | Route | Meaning |
 |---|---|
 | `POST campaigns/{sid}` | submit a campaign; returns `{campaign_id, name, state, created_at, started_at, finished_at, workflows:[{id, params, state, reason, stages:[{name, state, resource, task_id}]}]}` |
+| `POST problems/{sid}` | solve a science problem: the plugin builds the campaign and submits it as `campaigns/{sid}` would; same answer |
 | `GET campaigns/{sid}` | `{"campaigns": [summary, …]}`, newest first |
 | `GET campaign/{sid}/{cid}` | the full campaign record (below) |
 | `GET results/{sid}/{cid}` | parsed metrics — what the UI plots |
@@ -96,6 +97,28 @@ Plus the routes every orbit plugin has: `health`, `version`, `ui_config`,
   satisfies the requirements, a task that fails — is reported as campaign
   and stage *state*, not as an HTTP error. A submit is accepted as long as
   the spec is runnable.
+
+### Science problems
+
+Instead of the full campaign, a client may state the problem it wants
+solved and let the Campaign Manager build the campaign
+(`POST problems/default`, `atomic-campaign solve PROBLEM.json`):
+
+```json
+{"problem": "gb_transition", "steps": [63000, 96000, 108000],
+ "goal_frames": 1, "name": "gb-demo"}
+```
+
+```json
+{"problem": "synthetic_steering", "frames": 8, "goal_frames": 3}
+```
+
+The translation lives in the plugin (`atomic_wm/campaign/problem.py`), not
+in the broker, and reuses the workloads' body builders: `gb_transition` is
+`atomic-gb-frame spec` (optional `pattern`, `cores`), `synthetic_steering`
+is the synthetic demo body (optional `seed`). The campaign is the one the
+matching spec gives. An unknown `problem`, an unknown key or a bad value
+is a 400.
 
 ### Campaign record
 
@@ -375,6 +398,7 @@ Plugin construction knobs: `state_root`, `store_root`,
 ```
 atomic-campaign submit SPEC.json --sweep temperature=300,600,900
                                  [--wait [--timeout SEC]]
+atomic-campaign solve   PROBLEM.json [--wait [--timeout SEC]]
 atomic-campaign status  CID [--json]
 atomic-campaign results CID [--json]
 atomic-campaign list    [--json]
