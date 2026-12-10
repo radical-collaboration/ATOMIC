@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 310" font-family="Helvetica Neue, Helvetica, Arial, sans-serif">
+<rect x="306.3" y="44" width="125.4" height="226" fill="#fde4e2"/>
+<text x="369.0" y="38" text-anchor="middle" font-size="13" font-weight="600" fill="#c0392b">broker down (kill -9)</text>
+<rect x="470" y="6" width="15" height="11" fill="#0b3d6b"/><text x="491" y="16" font-size="12.5" fill="#333">radical.3</text>
+<rect x="580" y="6" width="15" height="11" fill="#6fa8d6"/><text x="601" y="16" font-size="12.5" fill="#333">Perlmutter</text>
+<text x="690" y="16" font-size="13" font-weight="700" fill="#c0392b">✕</text><text x="706" y="16" font-size="12.5" fill="#333">cancelled</text>
+<text x="74" y="66" text-anchor="end" font-size="12.5" fill="#333">frame 0</text>
+<line x1="84" y1="75" x2="812" y2="75" stroke="#eef1f4"/>
+<rect x="146.1" y="55" width="30.4" height="16" rx="2" fill="#6fa8d6"/>
+<rect x="201.7" y="55" width="30.4" height="16" rx="2" fill="#6fa8d6"/>
+<rect x="257.2" y="55" width="193.3" height="16" rx="2" fill="#0b3d6b"/>
+<text x="263.2" y="67" font-size="11.5" fill="#fff">analysis</text>
+<text x="74" y="93" text-anchor="end" font-size="12.5" fill="#333">frame 1</text>
+<line x1="84" y1="102" x2="812" y2="102" stroke="#eef1f4"/>
+<rect x="146.4" y="82" width="27.8" height="16" rx="2" fill="#0b3d6b"/>
+<rect x="198.5" y="82" width="30.5" height="16" rx="2" fill="#6fa8d6"/>
+<rect x="254.0" y="82" width="196.5" height="16" rx="2" fill="#0b3d6b"/>
+<text x="260.0" y="94" font-size="11.5" fill="#fff">analysis</text>
+<text x="74" y="120" text-anchor="end" font-size="12.5" fill="#333">frame 2</text>
+<line x1="84" y1="129" x2="812" y2="129" stroke="#eef1f4"/>
+<rect x="146.6" y="109" width="30.0" height="16" rx="2" fill="#6fa8d6"/>
+<rect x="202.4" y="109" width="28.1" height="16" rx="2" fill="#0b3d6b"/>
+<rect x="254.6" y="109" width="216.8" height="16" rx="2" fill="#6fa8d6"/>
+<text x="260.6" y="121" font-size="11.5" fill="#fff">analysis</text>
+<text x="74" y="147" text-anchor="end" font-size="12.5" fill="#333">frame 3</text>
+<line x1="84" y1="156" x2="812" y2="156" stroke="#eef1f4"/>
+<rect x="146.8" y="136" width="27.5" height="16" rx="2" fill="#0b3d6b"/>
+<rect x="199.1" y="136" width="28.1" height="16" rx="2" fill="#0b3d6b"/>
+<rect x="251.2" y="136" width="220.2" height="16" rx="2" fill="#6fa8d6"/>
+<text x="257.2" y="148" font-size="11.5" fill="#fff">analysis</text>
+<text x="74" y="174" text-anchor="end" font-size="12.5" fill="#333">frame 4</text>
+<line x1="84" y1="183" x2="812" y2="183" stroke="#eef1f4"/>
+<rect x="471.2" y="163" width="28.0" height="16" rx="2" fill="#0b3d6b"/>
+<rect x="523.6" y="163" width="27.8" height="16" rx="2" fill="#0b3d6b"/>
+<rect x="576.4" y="163" width="135.6" height="16" rx="2" fill="#0b3d6b"/>
+<text x="582.4" y="175" font-size="11.5" fill="#fff">analysis</text>
+<text x="74" y="201" text-anchor="end" font-size="12.5" fill="#333">frame 5</text>
+<line x1="84" y1="210" x2="812" y2="210" stroke="#eef1f4"/>
+<rect x="471.4" y="190" width="27.8" height="16" rx="2" fill="#0b3d6b"/>
+<rect x="523.9" y="190" width="30.3" height="16" rx="2" fill="#6fa8d6"/>
+<rect x="579.8" y="190" width="161.0" height="16" rx="2" fill="#6fa8d6"/>
+<text x="585.8" y="202" font-size="11.5" fill="#fff">analysis</text>
+<text x="74" y="228" text-anchor="end" font-size="12.5" fill="#333">frame 6</text>
+<line x1="84" y1="237" x2="812" y2="237" stroke="#eef1f4"/>
+<rect x="485.2" y="217" width="31.5" height="16" rx="2" fill="#6fa8d6"/>
+<rect x="540.9" y="217" width="30.3" height="16" rx="2" fill="#6fa8d6"/>
+<text x="596.5" y="230" font-size="15" font-weight="700" fill="#c0392b">✕</text>
+<text x="74" y="255" text-anchor="end" font-size="12.5" fill="#333">frame 7</text>
+<line x1="84" y1="264" x2="812" y2="264" stroke="#eef1f4"/>
+<rect x="626.6" y="244" width="28.0" height="16" rx="2" fill="#0b3d6b"/>
+<rect x="678.8" y="244" width="30.3" height="16" rx="2" fill="#6fa8d6"/>
+<text x="734.4" y="257" font-size="15" font-weight="700" fill="#c0392b">✕</text>
+<line x1="84.0" y1="266" x2="84.0" y2="271" stroke="#888"/><text x="84.0" y="285" text-anchor="middle" font-size="12" fill="#666">0</text>
+<line x1="150.0" y1="266" x2="150.0" y2="271" stroke="#888"/><text x="150.0" y="285" text-anchor="middle" font-size="12" fill="#666">10</text>
+<line x1="216.0" y1="266" x2="216.0" y2="271" stroke="#888"/><text x="216.0" y="285" text-anchor="middle" font-size="12" fill="#666">20</text>
+<line x1="282.0" y1="266" x2="282.0" y2="271" stroke="#888"/><text x="282.0" y="285" text-anchor="middle" font-size="12" fill="#666">30</text>
+<line x1="348.0" y1="266" x2="348.0" y2="271" stroke="#888"/><text x="348.0" y="285" text-anchor="middle" font-size="12" fill="#666">40</text>
+<line x1="414.0" y1="266" x2="414.0" y2="271" stroke="#888"/><text x="414.0" y="285" text-anchor="middle" font-size="12" fill="#666">50</text>
+<line x1="480.0" y1="266" x2="480.0" y2="271" stroke="#888"/><text x="480.0" y="285" text-anchor="middle" font-size="12" fill="#666">60</text>
+<line x1="546.0" y1="266" x2="546.0" y2="271" stroke="#888"/><text x="546.0" y="285" text-anchor="middle" font-size="12" fill="#666">70</text>
+<line x1="612.0" y1="266" x2="612.0" y2="271" stroke="#888"/><text x="612.0" y="285" text-anchor="middle" font-size="12" fill="#666">80</text>
+<line x1="678.0" y1="266" x2="678.0" y2="271" stroke="#888"/><text x="678.0" y="285" text-anchor="middle" font-size="12" fill="#666">90</text>
+<line x1="744.0" y1="266" x2="744.0" y2="271" stroke="#888"/><text x="744.0" y="285" text-anchor="middle" font-size="12" fill="#666">100</text>
+<line x1="810.0" y1="266" x2="810.0" y2="271" stroke="#888"/><text x="810.0" y="285" text-anchor="middle" font-size="12" fill="#666">110</text>
+<line x1="84" y1="266" x2="810.0" y2="266" stroke="#888"/>
+<text x="447.0" y="304" text-anchor="middle" font-size="12.5" fill="#666">seconds since submission · per frame: md, train, analysis</text>
+</svg>
