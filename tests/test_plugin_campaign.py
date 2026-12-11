@@ -452,6 +452,32 @@ class TestErrorMapping:
                                    % REASON_NO_RESOURCE
         assert 'lammps' in exc.value.detail
 
+    def test_409_liveness_only_is_transient(self, tmp_path):
+        # after a broker restart every member reads 'liveness is lost'
+        # until its endpoint reconnects: wait that out, do not fail
+        from atomic_wm.campaign.runner import is_transient
+        api, _ = self._api(tmp_path, {
+            ('POST', '/federation/submit/default'):
+                (409, {'detail': 'no resource satisfies requirements',
+                       'reasons': {'a.cpu': 'liveness is lost',
+                                   'b.cpu': 'liveness is suspect'}})})
+        with pytest.raises(FederationCallError) as exc:
+            asyncio.run(api.submit({'task_id': 't'}, {'cores': 1}))
+        assert is_transient(exc.value)
+        assert 'liveness is lost' in exc.value.detail
+
+    def test_409_liveness_and_a_mismatch_is_final(self, tmp_path):
+        # one member that does not match makes it a real answer
+        from atomic_wm.campaign.runner import is_transient
+        api, _ = self._api(tmp_path, {
+            ('POST', '/federation/submit/default'):
+                (409, {'detail': 'no resource satisfies requirements',
+                       'reasons': {'a.cpu': 'liveness is lost',
+                                   'b.gpu': 'gpus 0 < 1'}})})
+        with pytest.raises(FederationCallError) as exc:
+            asyncio.run(api.submit({'task_id': 't'}, {'gpus': 1}))
+        assert not is_transient(exc.value)
+
     def test_a_big_federation_only_gets_a_count_on_screen(self, tmp_path):
         reasons = {'r%d.cpu' % n: 'gpus 0 < 1' for n in range(4)}
         api, _  = self._api(tmp_path, {

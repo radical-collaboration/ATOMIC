@@ -52,6 +52,7 @@ from fastapi import FastAPI, HTTPException, Request
 from atomic_wm.campaign.planner import PlannerError, SweepPlanner
 from atomic_wm.campaign.runner  import (CampaignRunner, FederationAPI,
                                         FederationCallError,
+                                        FederationTransient,
                                         FederationUnavailable,
                                         DEFAULT_UNREACHABLE_BUDGET,
                                         call_error, describe,
@@ -213,9 +214,29 @@ class _FederationAPI(FederationAPI):
             reason = self._submit_reason(status, detail, data)
             if status == 409:
                 detail = self._submit_detail(detail, data)
+                if self._only_liveness(data):
+                    # every member is merely not live right now -- after a
+                    # broker restart the endpoints are still reconnecting:
+                    # wait that out (unreachable budget) instead of failing
+                    raise FederationTransient(REASON_NOT_STARTED, detail,
+                                              status=status)
             raise FederationCallError(reason, detail or 'HTTP %d' % status,
                                       status=status)
         return data if isinstance(data, dict) else {}
+
+    @classmethod
+    def _only_liveness(cls, data: Any) -> bool:
+        """Whether a 409 blames nothing but member liveness.
+
+        ``liveness is lost`` / ``liveness is suspect`` on every member is a
+        state that passes (an endpoint reconnecting after a broker restart),
+        not a mismatch of the requirements.
+        """
+
+        reasons = cls._member_reasons(data)
+        return bool(reasons) and all(
+            isinstance(v, str) and v.startswith('liveness is ')
+            for v in reasons.values())
 
     @staticmethod
     def _member_reasons(data: Any) -> Dict[str, Any]:

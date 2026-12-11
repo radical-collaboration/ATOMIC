@@ -156,8 +156,10 @@ def synthetic_submit_body(n_frames: int = 10, seed: int = 0, *,
         # with node_hour_scale 60 one wall second reads as one node-minute,
         # so a 5 s stage costs ~0.08 node-hours -- legible on screen
         'node_hour_scale' : 60.0,
-        'frame_node_hours': 1.0,
-        'budget_node_hours': 6.0,
+        # room for a broker outage of ~30 s while a frame runs (an outage
+        # is charged: the stages keep running on the resources)
+        'frame_node_hours': 2.0,
+        'budget_node_hours': 9.0,
     }
     params.update(aucam)
     return {'name'    : 'synthetic-frames',
