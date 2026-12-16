@@ -1,7 +1,7 @@
 """AuCaM adapter: plan and steer an ATOMIC campaign with AuCaM (plan 11, 3.2).
 
-AuCaM (Masha Goliyad's Campaign Manager, ``src.aucam``, pinned to devel @
-6842888) decides *what* runs: which frames start, which are cancelled, when
+AuCaM (Masha Goliyad's Campaign Manager, ``aucam``, pinned to release
+v0.1.0) decides *what* runs: which frames start, which are cancelled, when
 the campaign has reached its goal or spent its budget.  ATOMIC's
 :class:`~atomic_wm.campaign.runner.StageRunner` still decides *how* a frame
 runs: stage by stage through the federation.  The seam between the two:
@@ -155,11 +155,11 @@ from .state import (CANCELED, DONE, FAILED, INTERRUPTED, PENDING, RUNNING,
 from .store import ResultStore
 
 try:                                                      # pragma: no cover
-    from src.aucam import (CampaignBudget, CampaignController,
-                           CampaignDecision, CampaignManager, CampaignSpec,
-                           FIFOSchedulingPolicy, Goal, LaunchPriority,
-                           LaunchRequest, PolicyResult, WorkflowConfig,
-                           WorkflowResult)
+    from aucam import (CampaignBudget, CampaignController,
+                       CampaignDecision, CampaignManager, CampaignSpec,
+                       FIFOSchedulingPolicy, Goal, LaunchPriority,
+                       LaunchRequest, PolicyResult, WorkflowConfig,
+                       WorkflowResult)
     AUCAM_ERROR: Optional[BaseException] = None
 except ImportError as _exc:                               # pragma: no cover
     AUCAM_ERROR = _exc
@@ -195,7 +195,7 @@ _END_REASONS = {'goals_satisfied'     : REASON_GOAL,
 
 # --------------------------------------------------------------------------
 class AucamUnavailable(PlannerError):
-    """AuCaM is not importable here (``src.aucam``, Python >= 3.11)."""
+    """AuCaM is not importable here (``aucam``, Python >= 3.11)."""
 
 
 def require_aucam() -> None:
