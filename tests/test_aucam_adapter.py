@@ -6,8 +6,8 @@ shrunk), then is DONE.  Its outputs are the real tools' outputs -- the fake
 runs ``atomic-fake-*`` in-process at submit time (without the padding), so
 scores are exactly what a rehearsal would see.
 
-AuCaM (``aucam`` v0.1.0) must be importable -- install the release tag
-from github.com/radical-cybertools/aucam -- or the module is skipped.
+AuCaM (``aucam`` 0.2) must be importable -- install the ``service`` extra
+-- or the module is skipped.
 
 ``TestTrackAContract`` exercises "a cancelled ``StageRunner.run_workflow``
 cancels its ORBIT task", which the runner provides since the endpoint work.

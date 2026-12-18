@@ -77,8 +77,8 @@ Local broker + endpoint `ep_cm` hosting `atomic_campaign`, ORBIT `devel`
 
 ### 3.2 AuCaM integration
 
-Since 2026-12-16 the adapter is pinned to AuCaM release v0.1.0
-(`github.com/radical-cybertools/aucam`, imported as `aucam`).
+Since 2026-12-18 the `service` extra requires the AuCaM release 0.2 from
+PyPI (`aucam>=0.2,<0.3`).
 
 AuCaM was pinned to `devel` @ 6842888 for the demo. Its API changed several
 times since this plan was first written; the demo cannot absorb another
@@ -222,7 +222,7 @@ dispatcher events, #150.
 
 **AuCaM.** A PR in its own session adds a signal-handler opt-out and goals
 evaluated on workflow metrics. Neither is on the demo's critical path (§3.2).
-The demo pinned 6842888; the pin is now v0.1.0 (§3.2).
+The demo pinned 6842888; now it is `aucam>=0.2,<0.3` (§3.2).
 
 **Science workflow (decided 2026-11-21).** The real-science part of the demo
 is the grain-boundary chain, not bigsim: the same pipeline, but frames of

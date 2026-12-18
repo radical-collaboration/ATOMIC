@@ -7,7 +7,7 @@ import pytest
 
 import atomic_wm
 
-from atomic_wm.cli import campaign, join, leave, resources
+from atomic_wm.cli import campaign, join, leave, resources, service
 
 
 # ---------------------------------------------------------------------------
@@ -28,7 +28,7 @@ def test_plugins_package_imports_without_orbit():
 
 
 # ---------------------------------------------------------------------------
-@pytest.mark.parametrize('mod', [join, leave, resources, campaign])
+@pytest.mark.parametrize('mod', [join, leave, resources, campaign, service])
 def test_cli_modules_expose_a_working_parser(mod, capsys):
 
     # the placeholders these modules started out as are gone (P2/P4); what

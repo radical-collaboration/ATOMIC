@@ -9,7 +9,7 @@ import pytest
 
 from atomic_wm.campaign import aucam_adapter as aa
 from atomic_wm.campaign.planner import PlannerError
-from atomic_wm.workload import gb_frame
+from atomic_gb import gb_frame
 
 FAKE = '''#!%s
 import json, sys
