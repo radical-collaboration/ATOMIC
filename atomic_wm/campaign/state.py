@@ -14,6 +14,11 @@ REST routes return these dicts verbatim (see ``docs/campaign.md``).  The whole
 set is persisted to a single JSON file after every state change; on restart
 campaigns that were still ``RUNNING`` are marked ``INTERRUPTED`` (there is no
 resume -- the demo re-submits).
+
+Interrupting a campaign puts the tasks of its unfinished stages on the
+campaign's ``pending_cancels`` list, which is persisted with it and drained
+by the plugin once the federation answers -- without a resume nobody would
+collect those tasks, and they would hold HPC resources until they end.
 """
 
 from __future__ import annotations
@@ -53,6 +58,11 @@ REASON_INTERRUPTED = 'the service was restarted while this was running'
 
 # how many finished campaigns to keep (in memory and on disk)
 KEEP_TERMINAL = 50
+
+# the dispatcher session the federation submits every task through
+# (``FED_SESSION_SID`` in radical.orbit's ``plugin_federation``) -- the
+# fallback for a cancel of a task whose submit answer never arrived
+FED_DISPATCHER_SID = 'fed'
 
 
 # --------------------------------------------------------------------------
@@ -214,11 +224,69 @@ class Campaign:
     created_at:  float                  = field(default_factory=time.time)
     started_at:  float                  = field(default_factory=time.time)
     finished_at: Optional[float]        = None
+    # [{'task_id', 'dispatcher_sid'[, 'attempts', 'failing_since']}]:
+    # cancels the federation has not confirmed yet (it was unreachable);
+    # drained once it answers again, abandoned when that takes too long
+    pending_cancels: List[Dict[str, Any]] = field(default_factory=list)
+    # who plans the campaign: 'sweep' (fixed instances) or 'aucam' (the
+    # Campaign Manager launches frames as it goes); AuCaM's outcome summary
+    # lands in `outcome` when the campaign ends
+    planner:     str                    = 'sweep'
+    outcome:     Optional[Dict[str, Any]] = None
+    # an AuCaM campaign's steering rules (score location, good / poor
+    # thresholds, budget), so the UI can read scores and verdicts live
+    aucam:       Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
         d['workflows'] = [w.to_dict() for w in self.workflows]
         return d
+
+    def queue_cancel(self, task_id: str,
+                     dispatcher_sid: Optional[str] = None) -> bool:
+        """Add one task to ``pending_cancels`` (once per task id)."""
+
+        if self.cancel_pending(task_id):
+            return False
+        self.pending_cancels.append(
+            {'task_id': task_id,
+             'dispatcher_sid': dispatcher_sid or FED_DISPATCHER_SID})
+        return True
+
+    def unqueue_cancel(self, task_id: str) -> None:
+        """Drop one task from ``pending_cancels`` (it is settled)."""
+
+        self.pending_cancels[:] = [e for e in self.pending_cancels
+                                   if e.get('task_id') != task_id]
+
+    def note_cancel_failure(self, task_id: str, now: float) -> None:
+        """One more try of *task_id*'s cancel could not reach the
+        federation; the first such failure starts its clock."""
+
+        for entry in self.pending_cancels:
+            if entry.get('task_id') == task_id:
+                entry['attempts'] = int(entry.get('attempts') or 0) + 1
+                entry.setdefault('failing_since', now)
+
+    def requeue_cancel_last(self, task_id: str) -> None:
+        """Move *task_id*'s entry to the end: the next drain pass starts
+        with the entries behind it."""
+
+        mine = [e for e in self.pending_cancels if e.get('task_id') == task_id]
+        self.unqueue_cancel(task_id)
+        self.pending_cancels.extend(mine)
+
+    def abandon_cancel(self, task_id: str, why: str) -> None:
+        """Give up on *task_id*'s cancel; say so in ``detail``."""
+
+        self.unqueue_cancel(task_id)
+        note = 'cancel of task %s abandoned (%s)' % (task_id, why)
+        self.detail = '%s; %s' % (self.detail, note) if self.detail else note
+
+    def cancel_pending(self, task_id: str) -> bool:
+        """Whether *task_id* still waits on ``pending_cancels``."""
+
+        return any(e.get('task_id') == task_id for e in self.pending_cancels)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> 'Campaign':
@@ -249,6 +317,7 @@ class Campaign:
                 'state'      : self.state,
                 'reason'     : self.reason,
                 'sweep'      : self.sweep,
+                'planner'    : self.planner,
                 'created_at' : self.created_at,
                 'started_at' : self.started_at,
                 'finished_at': self.finished_at,
@@ -341,11 +410,16 @@ def prune_campaigns(campaigns: List[Campaign],
     """Keep every unfinished campaign and the newest *keep_terminal* others.
 
     A demo broker that is up for a day must not grow an unbounded state file
-    (or an unbounded ``GET campaigns`` listing).
+    (or an unbounded ``GET campaigns`` listing).  A finished campaign with
+    unsettled ``pending_cancels`` counts as unfinished: dropping it would
+    drop the only record of tasks still to be cancelled.
     """
 
-    live = [c for c in campaigns if not c.is_terminal()]
-    done = sorted((c for c in campaigns if c.is_terminal()),
+    def _live(c: Campaign) -> bool:
+        return not c.is_terminal() or bool(c.pending_cancels)
+
+    live = [c for c in campaigns if _live(c)]
+    done = sorted((c for c in campaigns if not _live(c)),
                   key=lambda c: (c.created_at if c.finished_at is None
                                  else c.finished_at), reverse=True)
     keep = set(id(c) for c in live) | set(id(c) for c in done[:keep_terminal])
@@ -397,6 +471,11 @@ def mark_interrupted(camp: Campaign) -> None:
 
     Used both on restart -- a campaign found ``RUNNING`` in the state file --
     and on an orderly shutdown, before the driver tasks are cancelled.
+
+    The task of every stage interrupted here is queued for a cancel
+    (``pending_cancels``).  Nothing is called from here: on shutdown the
+    federation may be going down too, and the plugin drains the list once
+    it answers -- at the latest after the next start.
     """
 
     why = REASON_INTERRUPTED
@@ -409,5 +488,7 @@ def mark_interrupted(camp: Campaign) -> None:
             wf.reason = wf.reason or why
         for stage in wf.stages:
             if not stage.is_terminal():
+                if stage.task_id and stage.state != PENDING:
+                    camp.queue_cancel(stage.task_id, stage.dispatcher_sid)
                 stage.state  = INTERRUPTED
                 stage.reason = stage.reason or why

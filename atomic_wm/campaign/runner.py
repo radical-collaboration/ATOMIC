@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import concurrent.futures as futures
 import logging
 import os
 import time
@@ -33,8 +34,9 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, \
                    Tuple
 
 from .state import Campaign, StageRun, WorkflowInstance
-from .state import (CANCELED, DONE, FAILED, PENDING, RUNNING, SKIPPED,
-                    STAGING, SUBMITTED, TERMINAL_STATES)
+from .state import (CANCELED, DONE, FAILED, INTERRUPTED, PENDING, RUNNING,
+                    SKIPPED, STAGING, SUBMITTED, TERMINAL_STATES,
+                    FED_DISPATCHER_SID, REASON_INTERRUPTED)
 from .store import ResultStore, Source, stage_manifest
 
 log = logging.getLogger('radical.orbit')
@@ -48,8 +50,27 @@ TASK_QUEUED   = ('NEW', 'PENDING', 'QUEUED')
 # installed; $ATOMIC_TOOL_PREFIX gives them an explicit home (see docs).
 _TOOL_PREFIX_ENV = 'ATOMIC_TOOL_PREFIX'
 
-# consecutive failed status lookups before a stage gives up
-MAX_POLL_FAILURES = 10
+# How long the federation may stay unreachable (transient errors only, see
+# :func:`is_transient`) before a stage gives up -- counted from the first
+# failed call of an uninterrupted run of failures, reset by every success.
+# It must cover a broker restart: the broker comes back, the federation
+# replays its state, the pilots reconnect (plans/11 §3.3).
+DEFAULT_UNREACHABLE_BUDGET = 300.0
+
+# back-off between two retries of a failed call while within the budget
+RETRY_MIN_INTERVAL = 1.0
+RETRY_MAX_INTERVAL = 10.0
+
+# how often one cancel is tried in place before it is left to the
+# persisted pending-cancel list (drained after the federation is back)
+CANCEL_ATTEMPTS = 3
+
+# when a pending cancel is given up: the federation has refused it with
+# transient errors for this long, or this many times.  Without a bound an
+# entry that never settles keeps its campaign from being pruned forever.
+CANCEL_MAX_AGE      = 3600.0
+CANCEL_MAX_ATTEMPTS = 360
+
 
 # Every ``reason`` below is shown on screen verbatim, so the set is small,
 # fixed and written in the demo's vocabulary.  Whatever ORBIT said goes to
@@ -81,6 +102,11 @@ def reason_failed(stage: 'StageRun') -> str:
     return 'the stage failed'
 
 
+# shielded cancels still running after their caller went away (a strong
+# reference, so the loop does not drop them)
+_BACKGROUND: 'set[asyncio.Future]' = set()
+
+
 # --------------------------------------------------------------------------
 class FederationUnavailable(RuntimeError):
     """The resource federation is not reachable on this service.
@@ -107,10 +133,18 @@ class FederationCallError(RuntimeError):
     the other plugin actually said.
     """
 
-    def __init__(self, reason: str, detail: str = '') -> None:
+    def __init__(self, reason: str, detail: str = '',
+                 status: Optional[int] = None) -> None:
         super().__init__(detail or reason)
         self.reason = reason
         self.detail = detail
+        self.status = status
+
+
+# --------------------------------------------------------------------------
+class FederationTransient(FederationCallError):
+    """A federation call failed for a reason that passes (see
+    :func:`is_transient_status`): retried within the unreachable budget."""
 
 
 # --------------------------------------------------------------------------
@@ -119,7 +153,164 @@ class TaskNotFound(FederationCallError):
     keep polling for the whole stage timeout."""
 
     def __init__(self, detail: str = '') -> None:
-        super().__init__(REASON_NO_STATUS, detail)
+        super().__init__(REASON_NO_STATUS, detail, status=404)
+
+
+# --------------------------------------------------------------------------
+def is_transient_status(status: int, detail: str = '') -> bool:
+    """Whether an HTTP answer from the federation is worth waiting out.
+
+    The ORBIT contract (plans/11 §3.3, §4):
+
+    - 503, with or without Retry-After: the broker's fast-fail for a
+      suspect endpoint or a full call table, a replay that is not done;
+    - 410 "shutting down": the plugin answers that while the broker stops;
+    - 404 "unknown session": the federation's dispatcher session is not
+      re-registered yet after a broker restart;
+    - any other 5xx: the far side broke, not the request.
+
+    Every other 4xx is an answer, not an outage: a 409 (a known task whose
+    class has no members now), any other 404 (the task is gone), a 400.
+    Submit, poll, collection and cancel all classify by this one function
+    (with :func:`is_transient` on top for transport errors).
+    """
+
+    text = str(detail or '').lower()
+    if 500 <= status <= 599:
+        return True
+    if status == 410 and 'shutting down' in text:
+        return True
+    if status == 404 and 'unknown session' in text:
+        return True
+    return False
+
+
+# --------------------------------------------------------------------------
+def call_error(status: int, detail: str, reason: str) -> FederationCallError:
+    """The exception a failed federation call raises, by its class."""
+
+    detail = detail or 'HTTP %d' % status
+    if is_transient_status(status, detail):
+        return FederationTransient(reason, detail, status=status)
+    if status == 404:
+        return TaskNotFound(detail)
+    return FederationCallError(reason, detail, status=status)
+
+
+# --------------------------------------------------------------------------
+def describe(exc: BaseException) -> str:
+    """``'TimeoutError: ...'`` -- a bare ``TimeoutError()`` has no text."""
+
+    text = str(exc)
+    return '%s: %s' % (type(exc).__name__, text) if text \
+           else type(exc).__name__
+
+
+# --------------------------------------------------------------------------
+def is_transient(exc: BaseException) -> bool:
+    """Transport errors and the transient HTTP answers above.
+
+    A timeout is one whichever module raised it: before Python 3.11
+    ``asyncio.TimeoutError`` and ``concurrent.futures.TimeoutError`` are
+    not the builtin ``TimeoutError``, so all three are named.
+    """
+
+    return isinstance(exc, (FederationTransient, ConnectionError,
+                            TimeoutError, asyncio.TimeoutError,
+                            futures.TimeoutError))
+
+
+# --------------------------------------------------------------------------
+async def try_cancel(fed: 'FederationAPI', campaign: Campaign,
+                     task_id: str, dispatcher_sid: str) -> bool:
+    """One cancel call; drop the task from the pending list unless the
+    federation is unreachable.  Returns whether the entry is settled.
+
+    A transient failure (:func:`is_transient`) keeps the entry; anything
+    else settles it -- a refused or unknown task is nothing left to stop.
+    """
+
+    try:
+        ok = await fed.cancel_task(dispatcher_sid, task_id)
+    except FederationUnavailable:
+        campaign.note_cancel_failure(task_id, time.time())
+        return False
+    except Exception as exc:                                  # noqa: BLE001
+        if is_transient(exc):
+            log.info('[atomic_campaign] cancel of %s deferred: %s',
+                     task_id, describe(exc))
+            campaign.note_cancel_failure(task_id, time.time())
+            return False
+        log.info('[atomic_campaign] cancel of %s refused: %s', task_id, exc)
+        ok = False
+    if not ok:
+        log.info('[atomic_campaign] cancel of %s not confirmed -- dropped',
+                 task_id)
+    campaign.unqueue_cancel(task_id)
+    return True
+
+
+# --------------------------------------------------------------------------
+def cancel_expired(entry: Dict[str, Any], now: float, *,
+                   max_age: float = CANCEL_MAX_AGE,
+                   max_attempts: int = CANCEL_MAX_ATTEMPTS) -> Optional[str]:
+    """Why a pending cancel is given up, or ``None`` while it is not.
+
+    The age counts from the first failed try, not from the queueing: the
+    cancels a shutdown queued are for the next start, however late.
+    """
+
+    attempts = int(entry.get('attempts') or 0)
+    if attempts >= max_attempts:
+        return '%d tries' % attempts
+    since = entry.get('failing_since')
+    if since is not None and now - float(since) >= max_age:
+        return 'unreachable for %.0f s' % (now - float(since))
+    return None
+
+
+# --------------------------------------------------------------------------
+async def drain_pending_cancels(fed: 'FederationAPI', campaign: Campaign, *,
+                                clock: Callable[[], float] = time.time,
+                                max_age: float = CANCEL_MAX_AGE,
+                                max_attempts: int = CANCEL_MAX_ATTEMPTS
+                                ) -> int:
+    """Try the pending cancels of *campaign* once; return how many settled
+    (an abandoned one included).
+
+    Stops at the first entry the federation could not take -- it is down
+    again, the rest would only fail the same way -- and moves that entry
+    to the end, so the next pass starts with the ones behind it.  An entry
+    past :func:`cancel_expired` is dropped, loudly, and recorded in the
+    campaign's ``detail``: its task may still run.
+    """
+
+    settled = 0
+    for entry in list(campaign.pending_cancels):
+        task_id = str(entry.get('task_id') or '')
+        if not task_id:
+            campaign.unqueue_cancel(task_id)
+            continue
+        if await try_cancel(fed, campaign, task_id,
+                            str(entry.get('dispatcher_sid')
+                                or FED_DISPATCHER_SID)):
+            settled += 1
+            continue
+        # judged only after a failed try: an entry is never dropped untried,
+        # e.g. at the first pass after a long shutdown
+        entry = next((e for e in campaign.pending_cancels
+                      if e.get('task_id') == task_id), entry)
+        why = cancel_expired(entry, clock(), max_age=max_age,
+                             max_attempts=max_attempts)
+        if why:
+            log.warning('[atomic_campaign] cancel of %s ABANDONED after %s '
+                        '-- the task may still run', task_id, why)
+            campaign.abandon_cancel(task_id, why)
+            settled += 1
+            continue
+        campaign.requeue_cancel_last(task_id)
+        break
+    return settled
 
 
 # --------------------------------------------------------------------------
@@ -167,7 +358,13 @@ class FederationAPI:
         raise NotImplementedError
 
     async def cancel_task(self, dispatcher_sid: str, task_id: str) -> bool:
-        """Best-effort dispatcher task cancel."""
+        """Dispatcher task cancel.
+
+        ``True`` once the task is cancelled or there is nothing left to
+        cancel, ``False`` for a refusal that retrying does not change.
+        Raises a transient error (:func:`is_transient`) when the federation
+        could not be reached -- the caller then keeps the cancel pending.
+        """
         raise NotImplementedError
 
 
@@ -180,8 +377,10 @@ class StageRunner:
                  poll_max_interval: float = 3.0,
                  stage_timeout:     float = 900.0,
                  queue_timeout:     float = 4 * 3600.0,
+                 unreachable_budget: float = DEFAULT_UNREACHABLE_BUDGET,
                  tool_prefix:       Optional[str] = None,
                  on_change:         Optional[Callable[[], None]] = None,
+                 wake_drainer:      Optional[Callable[[], None]] = None,
                  sleep:             Callable[[float], Any] = asyncio.sleep,
                  clock:             Callable[[], float] = time.time) -> None:
 
@@ -191,11 +390,33 @@ class StageRunner:
         self._poll_max     = float(poll_max_interval)
         self._timeout      = float(stage_timeout)
         self._queue_timeout = float(queue_timeout)
+        self._budget       = float(unreachable_budget)
         self._tool_prefix  = tool_prefix if tool_prefix is not None \
                              else os.environ.get(_TOOL_PREFIX_ENV)
         self._on_change    = on_change
+        # the owner's pending-cancel drainer: the ONE place that settles
+        # the list, so N runners never retry the same entry at once
+        self._wake_drainer = wake_drainer
         self._sleep        = sleep
         self._clock        = clock
+        # task ids whose ORBIT task may exist and is not settled -- not seen
+        # terminal, not cancelled (RULE B: such a task must not be left)
+        self._live: 'set[str]' = set()
+
+    # ----------------------------------------------------------------------
+    def _drain_cancels(self) -> None:
+        """Tell the owner's drainer to try the pending cancels now.
+
+        Called when the federation answers again after a failure, and when
+        a cancel is left pending.  The runner never drains the list itself.
+        """
+
+        if self._wake_drainer is None:
+            return
+        try:
+            self._wake_drainer()
+        except Exception as exc:                              # noqa: BLE001
+            log.warning('[atomic_campaign] drainer wake failed: %s', exc)
 
     # ----------------------------------------------------------------------
     def _changed(self) -> None:
@@ -247,8 +468,9 @@ class StageRunner:
 
         for stage in wf.stages:
             if failure is not None:
-                stage.state  = SKIPPED
-                stage.reason = 'stage %r did not succeed' % failure.name
+                if not stage.is_terminal():           # INTERRUPTED stays
+                    stage.state  = SKIPPED
+                    stage.reason = 'stage %r did not succeed' % failure.name
                 continue
             if cancel is not None and cancel.is_set():
                 stage.state  = CANCELED
@@ -283,7 +505,7 @@ class StageRunner:
             self._changed()
             raise
         except StageFailed as exc:
-            if stage.state != CANCELED:
+            if stage.state not in (CANCELED, INTERRUPTED):
                 stage.state = FAILED
             stage.reason = stage.reason or str(exc)
         except FederationCallError as exc:
@@ -293,15 +515,7 @@ class StageRunner:
             stage.reason = exc.reason
             stage.detail = exc.detail or None
         except asyncio.CancelledError:
-            # an orderly shutdown stamps INTERRUPTED *before* cancelling the
-            # driver -- never overwrite a state that is already final
-            if stage.state not in TERMINAL_STATES:
-                stage.state  = CANCELED
-                stage.reason = REASON_STOPPED
-            if wf.state not in TERMINAL_STATES:
-                wf.state  = CANCELED
-                wf.reason = wf.reason or stage.reason
-            self._changed()
+            await self._stage_cancelled(campaign, wf, stage)
             raise
         except Exception as exc:                              # noqa: BLE001
             log.exception('[atomic_campaign] stage %s/%s crashed',
@@ -310,7 +524,54 @@ class StageRunner:
             stage.reason = REASON_INCOMPLETE
             stage.detail = '%s: %s' % (type(exc).__name__, exc)
         finally:
+            self._queue_if_live(campaign, stage)
             self._changed()
+
+    # ----------------------------------------------------------------------
+    def _queue_if_live(self, campaign: Campaign, stage: StageRun) -> None:
+        """A stage ended FAILED/CANCELED while its task may still run:
+        queue a cancel for it.
+
+        Covers every end that did not cancel the task already -- the
+        unreachable budget ran out during the submit (it may have landed)
+        or the poll, a fatal poll answer, a crash.  The federation is
+        likely down then, so nothing is tried here: the owner's drainer
+        settles the entry once it answers.  An orderly shutdown never gets
+        here -- its stages are INTERRUPTED, not FAILED or CANCELED.
+        """
+
+        task_id = stage.task_id
+        if not task_id or task_id not in self._live \
+                or stage.state not in (FAILED, CANCELED):
+            return
+        self._live.discard(task_id)
+        if campaign.queue_cancel(task_id, stage.dispatcher_sid):
+            log.info('[atomic_campaign] cancel of %s queued: stage %s',
+                     task_id, stage.state)
+        self._drain_cancels()
+
+    # ----------------------------------------------------------------------
+    async def _stage_cancelled(self, campaign: Campaign,
+                               wf: WorkflowInstance, stage: StageRun) -> None:
+        """The driver (or whoever runs this workflow) was cancelled.
+
+        An orderly shutdown stamps INTERRUPTED *before* it cancels the
+        driver: then a final state is never overwritten and the task is not
+        cancelled here -- a service restart must not kill the work on the
+        resource (``mark_interrupted`` queued it for later).  Any other
+        cancel (a stopped campaign, a caller cancelling ``run_workflow``)
+        must reach the task, or it keeps running unobserved.
+        """
+
+        if stage.state not in TERMINAL_STATES:
+            if stage.state in (SUBMITTED, RUNNING):
+                await self._cancel_task(campaign, stage)
+            stage.state  = CANCELED
+            stage.reason = REASON_STOPPED
+        if wf.state not in TERMINAL_STATES:
+            wf.state  = CANCELED
+            wf.reason = wf.reason or stage.reason
+        self._changed()
 
     # ----------------------------------------------------------------------
     def _finish_workflow(self, wf: WorkflowInstance,
@@ -319,8 +580,8 @@ class StageRunner:
 
         if failure is None:
             wf.state, wf.reason = DONE, None
-        elif failure.state == CANCELED:
-            wf.state  = CANCELED
+        elif failure.state in (CANCELED, INTERRUPTED):
+            wf.state  = failure.state
             wf.reason = failure.reason
         else:
             wf.state  = FAILED
@@ -342,6 +603,8 @@ class StageRunner:
         failure.
         """
 
+        self._gate(campaign, stage)
+
         cid          = campaign.campaign_id
         stage.task_id = '%s-%s-%s' % (cid, wf.id, stage.name)
         stage.state   = STAGING if stage.inputs else SUBMITTED
@@ -361,17 +624,17 @@ class StageRunner:
             task['inputs_b64'] = inputs
 
         stage.state = SUBMITTED
-        resp = await self._fed.submit(task, dict(stage.requirements))
+        resp = await self._submit(campaign, stage, task, cancel)
         self._record_submit(stage, resp)
         self._changed()
 
         try:
-            task_dict = await self._poll_task(stage, cancel)
+            task_dict = await self._poll_task(campaign, stage, cancel)
         finally:
             self._changed()
 
         # collect FIRST -- the pilot may vanish moments after the task ends
-        collected = await self._collect(campaign, wf, stage)
+        collected = await self._collect(campaign, wf, stage, cancel)
         extra: Optional[Dict[str, Any]] = None
         if inputs:
             extra = {'inputs_staged':
@@ -383,8 +646,7 @@ class StageRunner:
         # the outcome is final BEFORE the manifest records it
         missing = [c['name'] for c in collected if c['via'] is None]
         if stage.state == DONE and missing:
-            stage.state  = FAILED
-            stage.reason = 'output(s) not collected: %s' % ', '.join(missing)
+            self._incomplete(stage, missing, cancel)
 
         try:
             self._store.write_manifest(
@@ -403,6 +665,86 @@ class StageRunner:
                                            entry['name'])
             if data is not None:
                 produced[entry['name']] = data
+
+    # ----------------------------------------------------------------------
+    async def _submit(self, campaign: Campaign, stage: StageRun,
+                      task: Dict[str, Any],
+                      cancel: Optional[asyncio.Event]) -> Dict[str, Any]:
+        """Submit, retrying transient errors within the unreachable budget.
+
+        Every retry sends the same task id.  By the ORBIT contract (plans/11
+        §4) a known task id answers with the existing record, so a submit
+        whose answer got lost is not run twice -- but only once ORBIT's
+        ``fix/federation-submit-ledger`` is merged.  On ORBIT devel without
+        it, ``plugin_federation._route_submit`` picks a class pool again
+        without consulting its ledger: a retry after a 5xx that came back
+        once the task had landed may land in another pool and create a
+        second task with the same id.
+        """
+
+        down_since: Optional[float] = None
+        interval = RETRY_MIN_INTERVAL
+        self._live.add(str(stage.task_id))
+        while True:
+            # a retry included: the first try may have landed, and
+            # mark_interrupted has queued it for the next start
+            self._gate(campaign, stage)
+            try:
+                resp = await self._fed.submit(task, dict(stage.requirements))
+            except Exception as exc:                          # noqa: BLE001
+                if not is_transient(exc):
+                    if down_since is None:
+                        # refused at the first try: nothing landed
+                        self._live.discard(str(stage.task_id))
+                    raise
+                now = self._clock()
+                if down_since is None:
+                    down_since = now
+                if now - down_since >= self._budget:
+                    raise FederationCallError(
+                        REASON_NOT_STARTED,
+                        'federation unreachable for %.0f s: %s'
+                        % (now - down_since, describe(exc))) from exc
+                log.info('[atomic_campaign] submit of %s deferred: %s',
+                         stage.task_id, describe(exc))
+                await self._sleep(interval)
+                interval = min(interval * 2, RETRY_MAX_INTERVAL)
+                # the submit may have landed: a stop must cancel it
+                await self._stop_if_canceled(campaign, stage, cancel)
+                continue
+            if down_since is not None:
+                self._drain_cancels()             # it answers again
+            return resp
+
+    # ----------------------------------------------------------------------
+    @staticmethod
+    def _gate(campaign: Campaign, stage: StageRun) -> None:
+        """RULE A: no stage is ever submitted for an INTERRUPTED campaign.
+
+        The service is stopping (or stopped): a new ORBIT task now would
+        be one nobody collects, and cancelling it would be the shutdown
+        cancelling ORBIT work.  Checked before every submit, retries
+        included, so it holds whoever drives the runner and however late
+        the stop lands.
+        """
+
+        if campaign.state != INTERRUPTED:
+            return
+        stage.state  = INTERRUPTED
+        stage.reason = stage.reason or REASON_INTERRUPTED
+        raise StageFailed(stage.reason)
+
+    # ----------------------------------------------------------------------
+    async def _stop_if_canceled(self, campaign: Campaign, stage: StageRun,
+                                cancel: Optional[asyncio.Event]) -> None:
+        """The campaign was stopped: cancel the task, end the stage."""
+
+        if cancel is None or not cancel.is_set():
+            return
+        await self._cancel_task(campaign, stage)
+        stage.state  = CANCELED
+        stage.reason = REASON_STOPPED
+        raise StageFailed(stage.reason)
 
     # ----------------------------------------------------------------------
     @staticmethod
@@ -461,7 +803,7 @@ class StageRunner:
         return out
 
     # ----------------------------------------------------------------------
-    async def _poll_task(self, stage: StageRun,
+    async def _poll_task(self, campaign: Campaign, stage: StageRun,
                          cancel: Optional[asyncio.Event]) -> Dict[str, Any]:
         """Poll until the task is terminal; 1 s, backing off to 3 s.
 
@@ -480,28 +822,30 @@ class StageRunner:
         deadline: Optional[float] = None
         interval = self._poll
         task_dict: Dict[str, Any] = {}
-        failures = 0
+        down_since: Optional[float] = None
 
         while True:
             await self._sleep(interval)
             interval = min(interval * 1.5, self._poll_max)
 
-            if cancel is not None and cancel.is_set():
-                await self._cancel_task(stage)
-                stage.state  = CANCELED
-                stage.reason = REASON_STOPPED
-                raise StageFailed(stage.reason)
+            await self._stop_if_canceled(campaign, stage, cancel)
 
-            task_dict, failures = await self._poll_once(stage, failures)
+            task_dict, down_since = await self._poll_once(stage, down_since)
 
             self._observe(stage, task_dict)
 
             state = str(task_dict.get('state') or '')
             if state in TASK_TERMINAL:
+                self._live.discard(str(stage.task_id))
                 return task_dict
 
+            # RULE A: once the campaign is INTERRUPTED no deadline below may
+            # fire -- a timeout would cancel the ORBIT task and overwrite
+            # the stamp with FAILED.  Stop polling and leave the task alone.
+            self._gate(campaign, stage)
+
             if self._clock() > hard_deadline:
-                await self._cancel_task(stage)
+                await self._cancel_task(campaign, stage)
                 stage.state  = FAILED
                 stage.reason = ('stage did not complete within %.0f s '
                                 '(last state: %s)'
@@ -523,7 +867,7 @@ class StageRunner:
 
             if deadline is None:
                 if self._clock() > queue_deadline:
-                    await self._cancel_task(stage)
+                    await self._cancel_task(campaign, stage)
                     stage.state  = FAILED
                     stage.reason = ('stage did not start within %.0f s '
                                     '(last state: %s)'
@@ -533,7 +877,7 @@ class StageRunner:
                 continue
 
             if self._clock() > deadline:
-                await self._cancel_task(stage)
+                await self._cancel_task(campaign, stage)
                 stage.state  = FAILED
                 stage.reason = ('stage timed out after %.0f s (last '
                                 'state: %s)'
@@ -542,34 +886,59 @@ class StageRunner:
 
     # ----------------------------------------------------------------------
     async def _poll_once(self, stage: StageRun,
-                         failures: int) -> Tuple[Dict[str, Any], int]:
-        """One status lookup; returns ``(task dict, consecutive failures)``.
+                         down_since: Optional[float]
+                         ) -> Tuple[Dict[str, Any], Optional[float]]:
+        """One status lookup; returns ``(task dict, unreachable since)``.
 
-        A 404 fails the stage immediately -- the task is gone and no amount
-        of waiting brings it back.  Any other error is transient *until* it
-        has happened :data:`MAX_POLL_FAILURES` times in a row; that stops a
-        broken federation from burning the whole stage timeout.
+        Errors are classified as for the submit (:func:`is_transient`): a
+        transport error, a 5xx, a 410 "shutting down" or a 404 "unknown
+        session" while the broker replays is waited out for up to the
+        unreachable budget, counted from the first failure of an
+        uninterrupted run; any success resets it.  Anything else -- a 409
+        (the class has no members any more), any other 4xx (a 404: the task
+        is gone), an unexpected error -- fails the stage at once, because
+        no amount of waiting changes it.  A missing federation is re-raised
+        for the campaign to report.
         """
 
         try:
-            return await self._fed.task(stage.task_id or '') or {}, 0
+            task_dict = await self._fed.task(stage.task_id or '') or {}
         except FederationUnavailable:
             raise
-        except TaskNotFound as exc:
-            stage.state  = FAILED
-            stage.reason = exc.reason
-            stage.detail = exc.detail or None
-            raise StageFailed(stage.reason) from exc
         except Exception as exc:                              # noqa: BLE001
-            failures += 1
-            log.info('[atomic_campaign] status of %s unreadable (%d/%d): %s',
-                     stage.task_id, failures, MAX_POLL_FAILURES, exc)
-            if failures >= MAX_POLL_FAILURES:
-                stage.state  = FAILED
+            if is_transient(exc):
+                return self._poll_failed(stage, down_since, exc)
+            if isinstance(exc, TaskNotFound):
+                self._live.discard(str(stage.task_id))     # it is gone
+            stage.state  = FAILED
+            if isinstance(exc, FederationCallError):
+                stage.reason = exc.reason
+                stage.detail = exc.detail or None
+            else:
                 stage.reason = REASON_NO_STATUS
-                stage.detail = str(exc)
-                raise StageFailed(stage.reason) from exc
-            return {}, failures
+                stage.detail = describe(exc)
+            raise StageFailed(stage.reason) from exc
+        if down_since is not None:
+            self._drain_cancels()                 # it answers again
+        return task_dict, None
+
+    # ----------------------------------------------------------------------
+    def _poll_failed(self, stage: StageRun, down_since: Optional[float],
+                     exc: BaseException
+                     ) -> Tuple[Dict[str, Any], Optional[float]]:
+
+        now = self._clock()
+        if down_since is None:
+            down_since = now
+        log.info('[atomic_campaign] status of %s unreadable for %.0f s: %s',
+                 stage.task_id, now - down_since, describe(exc))
+        if now - down_since >= self._budget:
+            stage.state  = FAILED
+            stage.reason = REASON_NO_STATUS
+            stage.detail = ('federation unreachable for %.0f s: %s'
+                            % (now - down_since, describe(exc)))
+            raise StageFailed(stage.reason) from exc
+        return {}, down_since
 
     # ----------------------------------------------------------------------
     def _observe(self, stage: StageRun, task_dict: Dict[str, Any]) -> None:
@@ -579,6 +948,11 @@ class StageRunner:
         chosen at dispatch, so the poll -- not the submit -- says where the
         stage runs.  A poll that names no resource leaves the last known
         placement alone: an unplaced task is not a failed one.
+
+        A stage with a final state keeps it: a shutdown stamps INTERRUPTED
+        while the runner may still poll, and a stage turned RUNNING again
+        would have its ORBIT task cancelled when the runner is cancelled
+        (RULE A).
         """
 
         state = str(task_dict.get('state') or '')
@@ -601,7 +975,8 @@ class StageRunner:
             self._changed()
         if task_dict.get('cwd'):
             stage.cwd = task_dict['cwd']
-        if state == 'RUNNING' and stage.state != RUNNING:
+        if state == 'RUNNING' and stage.state != RUNNING \
+                and stage.state not in TERMINAL_STATES:
             stage.state = RUNNING
             if stage.started_at is None:
                 stage.started_at = self._clock()
@@ -649,11 +1024,17 @@ class StageRunner:
     # ----------------------------------------------------------------------
     def _finish_stage(self, stage: StageRun,
                       task_dict: Dict[str, Any]) -> None:
-        """Map the terminal task dict onto the stage's outcome."""
+        """Map the terminal task dict onto the stage's outcome.
+
+        An INTERRUPTED stage keeps that state (RULE A): the stop stamped it
+        while the task ran, and its workflow must read INTERRUPTED too.
+        """
 
         state = str(task_dict.get('state') or '')
         stage.exit_code   = task_dict.get('exit_code')
         stage.finished_at = task_dict.get('finished_at') or self._clock()
+        if stage.state == INTERRUPTED:
+            return
         # success == DONE with a zero (or absent) exit code -- 00-overview
         if state == 'DONE' and stage.exit_code in (0, None):
             stage.state  = DONE
@@ -673,34 +1054,149 @@ class StageRunner:
                                % (state or 'unknown', stage.exit_code))
 
     # ----------------------------------------------------------------------
-    async def _cancel_task(self, stage: StageRun) -> None:
-        if not stage.dispatcher_sid or not stage.task_id:
+    async def _cancel_task(self, campaign: Campaign,
+                           stage: StageRun) -> None:
+        """Cancel the stage's task on the federation -- shielded, retried.
+
+        The cancel is put on the campaign's persisted pending-cancel list
+        *first*, then tried up to :data:`CANCEL_ATTEMPTS` times.  If the
+        federation stays unreachable the entry remains, and the owner's
+        drainer settles it once the federation answers again.  The shield
+        lets a cancel that is under way finish even when the caller is
+        cancelled again.
+        """
+
+        if not stage.task_id:
             return
+        # RULE A, cancel side: a stopping service never cancels ORBIT work.
+        # `mark_interrupted` has recorded the task already; the next start
+        # decides what happens to it.
+        if campaign.state == INTERRUPTED:
+            return
+        task_id = stage.task_id
+        sid     = stage.dispatcher_sid or FED_DISPATCHER_SID
+        self._live.discard(task_id)
+        campaign.queue_cancel(task_id, sid)
+        self._changed()
+
+        async def _attempts() -> None:
+            for attempt in range(CANCEL_ATTEMPTS):
+                if not campaign.cancel_pending(task_id):
+                    return                        # someone else settled it
+                if await try_cancel(self._fed, campaign, task_id, sid):
+                    self._changed()
+                    return
+                if attempt + 1 < CANCEL_ATTEMPTS:
+                    await self._sleep(min(self._poll_max * (attempt + 1),
+                                          RETRY_MAX_INTERVAL))
+            log.info('[atomic_campaign] cancel of %s left pending', task_id)
+            self._drain_cancels()
+
+        job = asyncio.ensure_future(_attempts())
+        _BACKGROUND.add(job)
+        job.add_done_callback(_BACKGROUND.discard)
         try:
-            await self._fed.cancel_task(stage.dispatcher_sid, stage.task_id)
+            # cancelled again while cancelling: the job carries on, the
+            # caller's cancel is honoured
+            await asyncio.shield(job)
         except Exception as exc:                              # noqa: BLE001
             log.info('[atomic_campaign] cancel of %s failed: %s',
-                     stage.task_id, exc)
+                     task_id, exc)
 
     # ----------------------------------------------------------------------
     async def _collect(self, campaign: Campaign, wf: WorkflowInstance,
-                       stage: StageRun) -> List[Dict[str, Any]]:
+                       stage: StageRun,
+                       cancel: Optional[asyncio.Event] = None
+                       ) -> List[Dict[str, Any]]:
         """Collect the declared outputs, immediately, in the documented order.
 
         1. the pilot's own ``staging`` plugin (works without a shared FS),
         2. the dispatcher's ``stage_out`` (shared FS),
         3. a direct read on the broker host (localhost).
+
+        An output that no source delivered while one of them failed with a
+        transient error (:func:`is_transient` -- the broker went away right
+        after the task ended) is tried again within the unreachable budget,
+        like a poll; any round that collects something resets it.  A
+        stopped campaign ends that wait: the task is over, there is nothing
+        to cancel, and the campaign must not stay RUNNING for the budget.
         """
 
-        collected = await self._store.collect(
-            campaign.campaign_id, wf.id, stage.name,
-            list(stage.declared_outputs), self._sources(stage))
-        stage.outputs = collected
+        def _stopped() -> bool:
+            return cancel is not None and cancel.is_set()
+
+        entries: Dict[str, Dict[str, Any]] = {}
+        names    = list(stage.declared_outputs)
+        interval = RETRY_MIN_INTERVAL
+        down_since: Optional[float] = None
+        while names:
+            transient: List[BaseException] = []
+            for entry in await self._store.collect(
+                    campaign.campaign_id, wf.id, stage.name, names,
+                    self._sources(stage, transient)):
+                entries[entry['name']] = entry
+            missing = [n for n in names if entries[n]['via'] is None]
+            if not missing or not transient or _stopped():
+                break
+            now = self._clock()
+            if down_since is None or len(missing) < len(names):
+                down_since = now
+            if now - down_since >= self._budget:
+                break
+            log.info('[atomic_campaign] outputs of %s deferred: %s',
+                     stage.task_id, describe(transient[-1]))
+            await self._pause(interval, cancel)
+            interval = min(interval * 2, RETRY_MAX_INTERVAL)
+            names = missing
+            if _stopped():
+                break
+
+        stage.outputs = [entries[n] for n in stage.declared_outputs
+                         if n in entries]
         self._changed()
-        return collected
+        return stage.outputs
 
     # ----------------------------------------------------------------------
-    def _sources(self, stage: StageRun) -> List[Source]:
+    async def _pause(self, seconds: float,
+                     cancel: Optional[asyncio.Event]) -> None:
+        """Back off for *seconds* -- or until the campaign is stopped.
+
+        A stop must be seen at once: a frame AuCaM cancels waits only
+        ``cancel_wait_s`` (as long as the longest back-off) before it
+        falls back to cancelling the runner task.
+        """
+
+        if cancel is None:
+            await self._sleep(seconds)
+            return
+        sleeper = asyncio.ensure_future(self._sleep(seconds))
+        stopper = asyncio.ensure_future(cancel.wait())
+        try:
+            await asyncio.wait({sleeper, stopper},
+                               return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            sleeper.cancel()
+            stopper.cancel()
+
+    # ----------------------------------------------------------------------
+    @staticmethod
+    def _incomplete(stage: StageRun, missing: List[str],
+                    cancel: Optional[asyncio.Event]) -> None:
+        """A DONE task whose outputs were not all collected: the stage
+        failed -- or was stopped, when the campaign stopped meanwhile."""
+
+        if cancel is not None and cancel.is_set():
+            stage.state  = CANCELED
+            stage.reason = REASON_STOPPED
+            stage.detail = 'output(s) not collected: %s' % ', '.join(missing)
+            return
+        stage.state  = FAILED
+        stage.reason = 'output(s) not collected: %s' % ', '.join(missing)
+
+    # ----------------------------------------------------------------------
+    def _sources(self, stage: StageRun,
+                 transient: List[BaseException]) -> List[Source]:
+        """The collection sources; *transient* gathers their outages."""
 
         async def _pilot(name: str) -> Optional[bytes]:
             if not stage.child_endpoint or not stage.cwd:
@@ -722,9 +1218,26 @@ class StageRunner:
                 return None
             return path.read_bytes()
 
-        return [('pilot_staging', _pilot),
-                ('dispatcher_stage_out', _stage_out),
+        return [_noting(('pilot_staging', _pilot), transient),
+                _noting(('dispatcher_stage_out', _stage_out), transient),
                 ('broker_local', _local)]
+
+
+# --------------------------------------------------------------------------
+def _noting(source: Source, transient: List[BaseException]) -> Source:
+    """*source*, recording its transient errors in *transient* (it still
+    raises them -- the store records every error per source)."""
+
+    label, call = source
+
+    async def _fetch(name: str) -> Optional[bytes]:
+        try:
+            return await call(name)
+        except Exception as exc:                              # noqa: BLE001
+            if is_transient(exc):
+                transient.append(exc)
+            raise
+    return label, _fetch
 
 
 # --------------------------------------------------------------------------

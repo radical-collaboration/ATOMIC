@@ -19,8 +19,10 @@ from atomic_wm.campaign.planner import SweepPlanner
 from atomic_wm.campaign.runner  import (CampaignRunner, FederationAPI,
                                         FederationCallError,
                                         FederationUnavailable, StageRunner,
-                                        TaskNotFound, MAX_POLL_FAILURES,
+                                        TaskNotFound,
+                                        call_error,
                                         REASON_NO_RESOURCE, REASON_NO_STATUS,
+                                        REASON_NOT_STARTED,
                                         REASON_STAGE_IN, REASON_CANCELED_RS)
 from atomic_wm.campaign.state   import (CANCELED, Campaign, DONE, FAILED,
                                         PENDING, RUNNING, WorkflowInstance,
@@ -69,7 +71,11 @@ class FakeFederation(FederationAPI):
         self.unavailable = unavailable
 
         self.submits    = []                  # [(task, requirements)]
-        self.cancels    = []                  # [(sid, task_id)]
+        self.cancels    = []                  # [(sid, task_id)] confirmed
+        self.cancel_calls = []                # [(sid, task_id)] attempted
+        # exceptions the next cancel calls raise, in order (then success)
+        self.cancel_errors = []
+        self.cancel_delay  = 0.0              # seconds one cancel call takes
         self.polls      = {}                  # task_id -> n polls
 
         self._pilot     = {}                  # (endpoint, path) -> bytes
@@ -96,6 +102,12 @@ class FakeFederation(FederationAPI):
         if plan.get('submit_error'):
             raise FederationCallError(REASON_NO_RESOURCE,
                                       plan['submit_error'])
+        self.submit_attempts = getattr(self, 'submit_attempts', [])
+        self.submit_attempts.append(task_id)
+        errors = plan.get('submit_errors') or []
+        n_try  = self.submit_attempts.count(task_id)
+        if n_try <= len(errors):
+            raise errors[n_try - 1]
 
         self._stage[task_id] = stage
         cwd = self.root / task_id
@@ -140,12 +152,10 @@ class FakeFederation(FederationAPI):
         plan  = self.plan(self._stage_of(task_id))
         if plan.get('task_404'):
             raise TaskNotFound('unknown task: %s' % task_id)
-        if plan.get('task_error'):
-            raise RuntimeError(plan['task_error'])
         polls = plan.get('polls') or [{'state': 'DONE', 'exit_code': 0}]
         entry = dict(polls[min(n, len(polls) - 1)])
-        if entry.get('raise'):
-            raise RuntimeError(entry['raise'])
+        if entry.get('raise_exc'):
+            raise entry['raise_exc']
         entry.setdefault('cwd', self._cwd.get(task_id))
         if 'resource' not in entry and 'member_id' not in entry:
             entry['resource'] = plan.get('resource', 'res-a')
@@ -157,12 +167,21 @@ class FakeFederation(FederationAPI):
         return [{'name': 'res-a'}, {'name': 'res-b'}]
 
     async def stage_out(self, dispatcher_sid, task_id, filename):
+        # exceptions the next stage_out calls of this stage raise, in order
+        errors = self.plan(self._stage_of(task_id)).get('stage_out_errors')
+        if errors:
+            raise errors.pop(0)
         return self._scratch.get((task_id, filename))
 
     async def staging_get(self, endpoint, path):
         return self._pilot.get((endpoint, path))
 
     async def cancel_task(self, dispatcher_sid, task_id):
+        self.cancel_calls.append((dispatcher_sid, task_id))
+        if self.cancel_delay:
+            await asyncio.sleep(self.cancel_delay)
+        if self.cancel_errors:
+            raise self.cancel_errors.pop(0)
         self.cancels.append((dispatcher_sid, task_id))
         return True
 
@@ -577,7 +596,7 @@ class TestFailures:
         fed = FakeFederation(tmp_path, plans={
             'md': {'outputs': {'md.json': _envelope('simulation', 1)},
                    'polls': [{'state': 'RUNNING'},
-                             {'raise': 'flaky'}] * 50}})
+                             {'raise_exc': ConnectionError('flaky')}] * 50}})
         camp  = _campaign(tmp_path, stages=[_spec()['stages'][0]])
         store = _store(tmp_path)
 
@@ -653,16 +672,22 @@ class TestFailures:
         assert 'unknown task' in (stage.detail or '')
         assert fed.polls[stage.task_id] == 1        # one look, then out
 
-    def test_repeated_status_errors_give_up_after_the_cap(self, tmp_path):
+    def test_repeated_status_errors_give_up_after_the_budget(self,
+                                                             tmp_path):
         fed = FakeFederation(tmp_path, plans={
             'md': {'outputs': {'md.json': b'{}'},
-                   'task_error': 'gateway said no'}})
-        camp = _campaign(tmp_path, stages=[_spec()['stages'][0]])
-        _run(fed, camp, _store(tmp_path), stage_timeout=10 ** 6)
+                   'polls': [{'raise_exc': call_error(
+                       502, 'gateway said no', REASON_NO_STATUS)}]}})
+        camp  = _campaign(tmp_path, stages=[_spec()['stages'][0]])
+        ticks = iter(range(0, 10 ** 6, 10))
+        _run(fed, camp, _store(tmp_path), stage_timeout=10 ** 6,
+             unreachable_budget=100, clock=lambda: float(next(ticks)))
         stage = camp.workflows[0].stages[0]
         assert stage.state  == 'FAILED'
         assert stage.reason == REASON_NO_STATUS
-        assert fed.polls[stage.task_id] == MAX_POLL_FAILURES
+        assert 'unreachable' in (stage.detail or '')
+        # ~100 s of 10 s ticks, not a fixed number of tries
+        assert 5 <= fed.polls[stage.task_id] <= 12
 
     def test_a_canceled_task_is_not_a_failure_text(self, tmp_path):
         fed = FakeFederation(tmp_path, plans={
@@ -971,3 +996,793 @@ class TestCampaignRollup:
         assert camp.refresh_state() == DONE
         assert camp.reason is None
         assert camp.detail is None
+
+
+# ---------------------------------------------------------------------------
+# a broker restart, as the runner sees it (plans/11 §3.3, §4 contract)
+# ---------------------------------------------------------------------------
+def _transients():
+    """One instance per transient class the contract names."""
+
+    return {
+        'connection'     : ConnectionError('transport not up'),
+        'timeout'        : TimeoutError('call timed out'),
+        '503'            : call_error(503, 'endpoint suspect', REASON_NO_STATUS),
+        '503-retry-after': call_error(503, 'replay pending; retry-after 1',
+                                      REASON_NO_STATUS),
+        '410-shutdown'   : call_error(410, '[federation] shutting down',
+                                      REASON_NO_STATUS),
+        '404-session'    : call_error(404, 'unknown session: fed',
+                                      REASON_NO_STATUS),
+        '500'            : call_error(500, 'internal error', REASON_NO_STATUS),
+        '502'            : call_error(502, 'bad gateway', REASON_NO_STATUS),
+    }
+
+
+def _md_only():
+    return [_spec()['stages'][0]]
+
+
+class TestErrorClasses:
+
+    @pytest.mark.parametrize('name', sorted(_transients()))
+    def test_the_contract_transients_are_transient(self, name):
+        from atomic_wm.campaign.runner import is_transient
+        assert is_transient(_transients()[name])
+
+    @pytest.mark.parametrize('module', ['asyncio', 'concurrent.futures'])
+    def test_a_timeout_is_transient_on_python_3_10(self, monkeypatch,
+                                                   module):
+        # before 3.11 these are not the builtin TimeoutError: give the
+        # module its own class, as 3.10 has it
+        import importlib
+        from atomic_wm.campaign.runner import is_transient
+        own = type('TimeoutError', (Exception,), {})
+        monkeypatch.setattr(importlib.import_module(module), 'TimeoutError',
+                            own)
+        assert is_transient(own('timed out'))
+
+    @pytest.mark.parametrize('status, detail, cls', [
+        (409, 'class gpu has no members', FederationCallError),
+        (404, 'unknown task: t1',         TaskNotFound),
+        (410, 'session fed is closing',   FederationCallError),
+        (400, 'bad body',                 FederationCallError),
+        (422, 'unprocessable',            FederationCallError)])
+    def test_answers_are_not_transient(self, status, detail, cls):
+        from atomic_wm.campaign.runner import is_transient
+        exc = call_error(status, detail, REASON_NO_STATUS)
+        assert type(exc) is cls
+        assert exc.status == status
+        assert not is_transient(exc)
+
+
+class TestBrokerOutageWhilePolling:
+
+    @pytest.mark.parametrize('name', sorted(_transients()))
+    def test_an_outage_within_the_budget_is_waited_out(self, tmp_path, name):
+        exc = _transients()[name]
+        fed = FakeFederation(tmp_path, plans={
+            'md': {'outputs': {'md.json': _envelope('simulation', 1)},
+                   'polls': [{'state': 'RUNNING'}]
+                            + [{'raise_exc': exc}] * 20
+                            + [{'state': 'DONE', 'exit_code': 0}]}})
+        camp  = _campaign(tmp_path, stages=_md_only())
+        ticks = iter(range(0, 10 ** 6, 5))            # 20 polls ~ 200 s
+        _run(fed, camp, _store(tmp_path), unreachable_budget=300,
+             clock=lambda: float(next(ticks)))
+        stage = camp.workflows[0].stages[0]
+        assert stage.state == 'DONE', (stage.reason, stage.detail)
+        assert camp.state  == 'DONE'
+
+    @pytest.mark.parametrize('name', sorted(_transients()))
+    def test_an_outage_past_the_budget_fails_the_stage(self, tmp_path, name):
+        exc = _transients()[name]
+        fed = FakeFederation(tmp_path, plans={
+            'md': {'outputs': {'md.json': b'{}'},
+                   'polls': [{'state': 'RUNNING'}, {'raise_exc': exc}]}})
+        camp  = _campaign(tmp_path, stages=_md_only())
+        ticks = iter(range(0, 10 ** 6, 5))
+        _run(fed, camp, _store(tmp_path), unreachable_budget=100,
+             stage_timeout=10 ** 6, clock=lambda: float(next(ticks)))
+        stage = camp.workflows[0].stages[0]
+        assert stage.state  == 'FAILED'
+        assert stage.reason == REASON_NO_STATUS
+        assert 'unreachable for' in stage.detail
+        # it waited (budget / tick polls), it did not give up at once
+        assert fed.polls[stage.task_id] > 5
+
+    @pytest.mark.parametrize('name', sorted(_transients()))
+    def test_a_stage_out_of_budget_queues_its_cancel(self, tmp_path, name):
+        # the task was RUNNING when the federation went away: failing the
+        # stage must not leave it running on the resource
+        from atomic_wm.campaign.runner import drain_pending_cancels
+        exc = _transients()[name]
+        fed = FakeFederation(tmp_path, plans={
+            'md': {'outputs': {'md.json': b'{}'},
+                   'polls': [{'state': 'RUNNING'}, {'raise_exc': exc}]}})
+        camp  = _campaign(tmp_path, stages=_md_only())
+        ticks = iter(range(0, 10 ** 6, 5))
+        _run(fed, camp, _store(tmp_path), unreachable_budget=100,
+             stage_timeout=10 ** 6, clock=lambda: float(next(ticks)))
+        stage = camp.workflows[0].stages[0]
+        assert stage.state == 'FAILED'
+        assert camp.pending_cancels == [{'task_id': stage.task_id,
+                                         'dispatcher_sid': 'sid-a'}]
+        assert fed.cancel_calls == []          # it is down: only queued
+        # the federation is back: the drainer settles it
+        assert asyncio.run(drain_pending_cancels(fed, camp)) == 1
+        assert fed.cancels == [('sid-a', stage.task_id)]
+        assert camp.pending_cancels == []
+
+    def test_a_409_poll_queues_its_cancel(self, tmp_path):
+        # a known task whose class lost its members may still be queued
+        exc = call_error(409, 'class gpu has no members', REASON_NO_STATUS)
+        fed = FakeFederation(tmp_path, plans={
+            'md': {'outputs': {'md.json': b'{}'},
+                   'polls': [{'raise_exc': exc}]}})
+        camp = _campaign(tmp_path, stages=_md_only())
+        _run(fed, camp, _store(tmp_path))
+        stage = camp.workflows[0].stages[0]
+        assert stage.state == 'FAILED'
+        assert [e['task_id'] for e in camp.pending_cancels] == \
+               [stage.task_id]
+
+    def test_a_lost_task_queues_no_cancel(self, tmp_path):
+        exc = call_error(404, 'unknown task: x', REASON_NO_STATUS)
+        fed = FakeFederation(tmp_path, plans={
+            'md': {'outputs': {'md.json': b'{}'},
+                   'polls': [{'raise_exc': exc}]}})
+        camp = _campaign(tmp_path, stages=_md_only())
+        _run(fed, camp, _store(tmp_path))
+        assert camp.workflows[0].stages[0].state == 'FAILED'
+        assert camp.pending_cancels == []
+
+    def test_a_finished_task_queues_no_cancel(self, tmp_path):
+        fed = FakeFederation(tmp_path, plans={
+            'md': {'outputs': {'md.json': b'{}'},
+                   'polls': [{'state': 'FAILED', 'exit_code': 1}]}})
+        camp = _campaign(tmp_path, stages=_md_only())
+        _run(fed, camp, _store(tmp_path))
+        assert camp.workflows[0].stages[0].state == 'FAILED'
+        assert camp.pending_cancels == []
+
+    @pytest.mark.parametrize('name', ['connection', '503', '500'])
+    def test_an_outage_after_the_task_ended_still_collects(self, tmp_path,
+                                                           name):
+        # the task finished, then the broker went away before its outputs
+        # were fetched: the collection waits the outage out like a poll
+        exc = _transients()[name]
+        fed = FakeFederation(tmp_path, plans={
+            'md': {'outputs': {'md.json': _envelope('simulation', 1)},
+                   'stage_out_errors': [exc] * 6}})
+        camp  = _campaign(tmp_path, stages=_md_only())
+        ticks = iter(range(0, 10 ** 6, 5))
+        _run(fed, camp, _store(tmp_path), unreachable_budget=100,
+             clock=lambda: float(next(ticks)),
+             sleep=lambda _s: asyncio.sleep(0))
+        stage = camp.workflows[0].stages[0]
+        assert stage.state == 'DONE', (stage.reason, stage.outputs)
+        assert stage.outputs[0]['via'] == 'dispatcher_stage_out'
+
+    def test_an_outage_past_the_budget_leaves_outputs_uncollected(
+            self, tmp_path):
+        fed = FakeFederation(tmp_path, plans={
+            'md': {'outputs': {'md.json': b'{}'},
+                   'stage_out_errors': [ConnectionError('down')] * 1000}})
+        camp  = _campaign(tmp_path, stages=_md_only())
+        ticks = iter(range(0, 10 ** 6, 10))
+        _run(fed, camp, _store(tmp_path), unreachable_budget=100,
+             clock=lambda: float(next(ticks)),
+             sleep=lambda _s: asyncio.sleep(0))
+        stage = camp.workflows[0].stages[0]
+        assert stage.state == 'FAILED'
+        assert 'not collected: md.json' in stage.reason
+        errors = fed.plans['md']['stage_out_errors']
+        assert 1000 - len(errors) >= 5             # it waited, then gave up
+        assert 'ConnectionError' in \
+               stage.outputs[0]['errors']['dispatcher_stage_out']
+
+    def test_a_stop_ends_the_collection_wait(self, tmp_path):
+        # the broker is away after the task ended and the campaign is
+        # stopped: the stage ends CANCELED now, not after the budget
+        fed = FakeFederation(tmp_path, plans={
+            'md': {'outputs': {'md.json': b'{}'},
+                   'stage_out_errors': [ConnectionError('down')] * 1000}})
+        camp   = _campaign(tmp_path, stages=_md_only())
+        runner = CampaignRunner(fed, _store(tmp_path), poll_interval=0,
+                                poll_max_interval=0,
+                                unreachable_budget=10 ** 6,
+                                sleep=lambda _s: asyncio.sleep(0))
+        errors = fed.plans['md']['stage_out_errors']
+        real   = fed.stage_out
+
+        async def _stage_out(*args):
+            if len(errors) == 997:
+                runner.cancel()
+            return await real(*args)
+
+        fed.stage_out = _stage_out
+        asyncio.run(runner.run(camp))
+        stage = camp.workflows[0].stages[0]
+        assert stage.state == 'CANCELED', (stage.state, stage.reason)
+        assert stage.reason == 'the campaign was stopped'
+        assert len(errors) >= 990
+        assert camp.state == 'CANCELED'
+        assert fed.cancel_calls == []           # the task was over
+
+    def test_a_stop_during_the_collection_back_off_is_seen_at_once(
+            self, tmp_path):
+        # real back-off (1 s, then 2 s): the stop lands 0.1 s into it and
+        # the stage ends now, not when the back-off is over
+        import time
+        fed = FakeFederation(tmp_path, plans={
+            'md': {'outputs': {'md.json': b'{}'},
+                   'stage_out_errors': [ConnectionError('down')] * 1000}})
+        camp   = _campaign(tmp_path, stages=_md_only())
+        runner = CampaignRunner(fed, _store(tmp_path), poll_interval=0,
+                                poll_max_interval=0,
+                                unreachable_budget=10 ** 6)
+        took   = {}
+
+        async def _scenario():
+            job = asyncio.ensure_future(runner.run(camp))
+            errors = fed.plans['md']['stage_out_errors']
+            while len(errors) == 1000:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.1)
+            t0 = time.monotonic()
+            runner.cancel()
+            await job
+            took['s'] = time.monotonic() - t0
+
+        asyncio.run(_scenario())
+        assert camp.workflows[0].stages[0].state == 'CANCELED'
+        assert took['s'] < 0.5, took
+
+    def test_a_missing_output_is_not_waited_for(self, tmp_path):
+        # no source failed transiently: the file is simply not there
+        fed = FakeFederation(tmp_path, plans={'md': {'outputs': {}}})
+        camp  = _campaign(tmp_path, stages=_md_only())
+        sleeps = []
+        _run(fed, camp, _store(tmp_path),
+             sleep=lambda s: sleeps.append(s) or asyncio.sleep(0))
+        stage = camp.workflows[0].stages[0]
+        assert stage.state == 'FAILED'
+        assert 'not collected' in stage.reason
+        assert len(sleeps) == 1                    # the single poll's
+
+    def test_a_success_resets_the_budget(self, tmp_path):
+        # outages of ~60 s each, separated by one good answer, never add
+        # up to a failure under a 100 s budget
+        exc = ConnectionError('down')
+        fed = FakeFederation(tmp_path, plans={
+            'md': {'outputs': {'md.json': _envelope('simulation', 1)},
+                   'polls': ([{'raise_exc': exc}] * 6
+                             + [{'state': 'RUNNING'}]) * 5
+                            + [{'state': 'DONE'}]}})
+        camp  = _campaign(tmp_path, stages=_md_only())
+        ticks = iter(range(0, 10 ** 6, 5))
+        _run(fed, camp, _store(tmp_path), unreachable_budget=100,
+             stage_timeout=10 ** 6, clock=lambda: float(next(ticks)))
+        assert camp.workflows[0].stages[0].state == 'DONE'
+
+    def test_a_404_unknown_session_is_not_a_lost_task(self, tmp_path):
+        # the replay race after a broker restart: one 404 'unknown
+        # session: fed' must not fail the stage (it used to, at once)
+        exc = call_error(404, 'unknown session: fed', REASON_NO_STATUS)
+        fed = FakeFederation(tmp_path, plans={
+            'md': {'outputs': {'md.json': _envelope('simulation', 1)},
+                   'polls': [{'raise_exc': exc}, {'state': 'DONE'}]}})
+        camp = _campaign(tmp_path, stages=_md_only())
+        _run(fed, camp, _store(tmp_path))
+        assert camp.workflows[0].stages[0].state == 'DONE'
+
+    def test_any_other_404_still_fails_at_once(self, tmp_path):
+        exc = call_error(404, 'unknown task: x', REASON_NO_STATUS)
+        fed = FakeFederation(tmp_path, plans={
+            'md': {'outputs': {'md.json': b'{}'},
+                   'polls': [{'raise_exc': exc}, {'state': 'DONE'}]}})
+        camp = _campaign(tmp_path, stages=_md_only())
+        _run(fed, camp, _store(tmp_path))
+        stage = camp.workflows[0].stages[0]
+        assert stage.state == 'FAILED'
+        assert fed.polls[stage.task_id] == 1
+
+    @pytest.mark.parametrize('exc', [
+        call_error(400, 'bad request', REASON_NO_STATUS),
+        RuntimeError('a bug, not an outage')], ids=['400', 'unexpected'])
+    def test_a_4xx_or_an_unexpected_error_fails_at_once(self, tmp_path, exc):
+        # submit and poll classify alike: only the transients are waited
+        # out, everything else fails the stage on the first look
+        fed = FakeFederation(tmp_path, plans={
+            'md': {'outputs': {'md.json': b'{}'},
+                   'polls': [{'raise_exc': exc}, {'state': 'DONE'}]}})
+        camp = _campaign(tmp_path, stages=_md_only())
+        _run(fed, camp, _store(tmp_path), unreachable_budget=10 ** 6)
+        stage = camp.workflows[0].stages[0]
+        assert stage.state  == 'FAILED'
+        assert stage.reason == REASON_NO_STATUS
+        assert fed.polls[stage.task_id] == 1
+
+    def test_a_409_fails_at_once(self, tmp_path):
+        exc = call_error(409, 'class gpu has no members', REASON_NO_STATUS)
+        fed = FakeFederation(tmp_path, plans={
+            'md': {'outputs': {'md.json': b'{}'},
+                   'polls': [{'raise_exc': exc}, {'state': 'DONE'}]}})
+        camp = _campaign(tmp_path, stages=_md_only())
+        _run(fed, camp, _store(tmp_path), unreachable_budget=10 ** 6)
+        stage = camp.workflows[0].stages[0]
+        assert stage.state  == 'FAILED'
+        assert 'no members' in stage.detail
+        assert fed.polls[stage.task_id] == 1
+
+
+class TestSubmitRetry:
+
+    @pytest.mark.parametrize('name', sorted(_transients()))
+    def test_a_transient_submit_error_is_retried_with_the_same_id(
+            self, tmp_path, name):
+        exc = _transients()[name]
+        fed = FakeFederation(tmp_path, plans={
+            'md': {'outputs': {'md.json': _envelope('simulation', 1)},
+                   'submit_errors': [exc, exc]}})
+        camp = _campaign(tmp_path, stages=_md_only())
+        _run(fed, camp, _store(tmp_path),
+             sleep=lambda _s: asyncio.sleep(0))
+        stage = camp.workflows[0].stages[0]
+        assert stage.state == 'DONE', (stage.reason, stage.detail)
+        assert fed.submit_attempts == ['cmp-test-wf-000-md'] * 3
+
+    def test_submit_gives_up_after_the_budget(self, tmp_path):
+        exc = ConnectionError('down')
+        fed = FakeFederation(tmp_path, plans={
+            'md': {'outputs': {'md.json': b'{}'},
+                   'submit_errors': [exc] * 1000}})
+        camp  = _campaign(tmp_path, stages=_md_only())
+        ticks = iter(range(0, 10 ** 6, 10))
+        _run(fed, camp, _store(tmp_path), unreachable_budget=100,
+             clock=lambda: float(next(ticks)),
+             sleep=lambda _s: asyncio.sleep(0))
+        stage = camp.workflows[0].stages[0]
+        assert stage.state  == 'FAILED'
+        assert stage.reason == REASON_NOT_STARTED
+        assert 'unreachable' in stage.detail
+        assert 5 <= len(fed.submit_attempts) <= 15
+        # one of those submits may have landed: its cancel is queued, on
+        # the federation's own dispatcher session (no answer named one)
+        assert camp.pending_cancels == [{'task_id': stage.task_id,
+                                         'dispatcher_sid': 'fed'}]
+
+    def test_a_409_submit_is_not_retried(self, tmp_path):
+        exc = call_error(409, 'no class has an eligible member', 'x')
+        fed = FakeFederation(tmp_path, plans={
+            'md': {'outputs': {'md.json': b'{}'},
+                   'submit_errors': [exc, exc]}})
+        camp = _campaign(tmp_path, stages=_md_only())
+        _run(fed, camp, _store(tmp_path))
+        assert camp.workflows[0].stages[0].state == 'FAILED'
+        assert len(fed.submit_attempts) == 1
+        # refused at the first try: there is no task to cancel
+        assert camp.pending_cancels == []
+
+
+def _start_and_cancel(fed, camp, store, *, before_cancel=None, **kwargs):
+    """Run one workflow as a task, cancel the TASK once it was submitted."""
+
+    kwargs.setdefault('poll_interval', 0)
+    kwargs.setdefault('poll_max_interval', 0)
+    runner = StageRunner(fed, store, **kwargs)
+    wf     = camp.workflows[0]
+
+    async def _scenario():
+        task = asyncio.ensure_future(runner.run_workflow(camp, wf))
+        for _ in range(200):
+            if fed.submits:
+                break
+            await asyncio.sleep(0)
+        if before_cancel is not None:
+            before_cancel()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(_scenario())
+    return wf
+
+
+class TestCancelReachesTheFederation:
+
+    def test_a_cancelled_run_workflow_cancels_its_task(self, tmp_path):
+        fed = FakeFederation(tmp_path, plans={
+            'md': {'outputs': {'md.json': b'{}'},
+                   'polls': [{'state': 'RUNNING'}]}})
+        camp = _campaign(tmp_path, stages=_md_only())
+        wf   = _start_and_cancel(fed, camp, _store(tmp_path))
+        assert wf.stages[0].state == 'CANCELED'
+        assert fed.cancels == [('sid-a', 'cmp-test-wf-000-md')]
+        assert camp.pending_cancels == []
+
+    def test_the_cancel_is_retried_when_the_first_call_fails(self, tmp_path):
+        fed = FakeFederation(tmp_path, plans={
+            'md': {'outputs': {'md.json': b'{}'},
+                   'polls': [{'state': 'RUNNING'}]}})
+        fed.cancel_errors = [ConnectionError('down')]
+        camp = _campaign(tmp_path, stages=_md_only())
+        _start_and_cancel(fed, camp, _store(tmp_path))
+        assert len(fed.cancel_calls) == 2
+        assert fed.cancels == [('sid-a', 'cmp-test-wf-000-md')]
+        assert camp.pending_cancels == []
+
+    def test_a_stopped_campaign_retries_its_cancel(self, tmp_path):
+        fed = FakeFederation(tmp_path, plans={
+            'md': {'outputs': {'md.json': b'{}'},
+                   'polls': [{'state': 'RUNNING'}]}})
+        fed.cancel_errors = [TimeoutError('slow')]
+        camp   = _campaign(tmp_path, stages=_md_only())
+        runner = CampaignRunner(fed, _store(tmp_path), poll_interval=0,
+                                poll_max_interval=0)
+
+        async def _scenario():
+            task = asyncio.ensure_future(runner.run(camp))
+            for _ in range(200):
+                if fed.submits:
+                    break
+                await asyncio.sleep(0)
+            runner.cancel()
+            await task
+
+        asyncio.run(_scenario())
+        assert camp.state  == 'CANCELED'
+        assert fed.cancels == [('sid-a', 'cmp-test-wf-000-md')]
+
+    def test_an_unreachable_federation_leaves_the_cancel_pending(
+            self, tmp_path):
+        fed = FakeFederation(tmp_path, plans={
+            'md': {'outputs': {'md.json': b'{}'},
+                   'polls': [{'state': 'RUNNING'}]}})
+        fed.cancel_errors = [ConnectionError('down')] * 10
+        camp = _campaign(tmp_path, stages=_md_only())
+        _start_and_cancel(fed, camp, _store(tmp_path))
+        assert fed.cancels == []
+        [entry] = camp.pending_cancels
+        assert (entry['task_id'], entry['dispatcher_sid']) == \
+               ('cmp-test-wf-000-md', 'sid-a')
+        assert entry['attempts'] == 3            # tried in place, counted
+
+    def test_a_cancel_that_never_gets_through_is_abandoned(self, tmp_path):
+        from atomic_wm.campaign.runner import drain_pending_cancels
+        fed  = FakeFederation(tmp_path)
+        fed.cancel_errors = [ConnectionError('down')] * 10
+        camp = _campaign(tmp_path, stages=_md_only())
+        camp.queue_cancel('t1', 'fed')
+        assert asyncio.run(drain_pending_cancels(
+            fed, camp, max_attempts=2)) == 0
+        # the second failed try reaches the bound: abandoned after it
+        assert asyncio.run(drain_pending_cancels(
+            fed, camp, max_attempts=2)) == 1
+        assert len(fed.cancel_calls) == 2
+        assert camp.pending_cancels == []
+        assert 'cancel of task t1 abandoned (2 tries)' in camp.detail
+
+    def test_a_cancel_failing_for_too_long_is_abandoned(self, tmp_path):
+        from atomic_wm.campaign.runner import drain_pending_cancels
+        fed  = FakeFederation(tmp_path)
+        camp = _campaign(tmp_path, stages=_md_only())
+        camp.detail = 'earlier'
+        camp.queue_cancel('t1', 'fed')
+        camp.queue_cancel('t2', 'fed')
+        camp.note_cancel_failure('t1', 1000.0)
+        fed.cancel_errors = [ConnectionError('down')]  # t1's try fails
+        assert asyncio.run(drain_pending_cancels(
+            fed, camp, clock=lambda: 1000.0 + 3600)) == 2
+        # t1 was tried once more, failed, and was then abandoned by age
+        assert fed.cancel_calls == [('fed', 't1'), ('fed', 't2')]
+        assert camp.pending_cancels == []
+        assert camp.detail.startswith('earlier; cancel of task t1 abandoned')
+
+    def test_the_age_counts_from_the_first_failure(self, tmp_path):
+        # a cancel queued by a shutdown is for the next start, however
+        # late that is: never tried, it is not old
+        from atomic_wm.campaign.runner import drain_pending_cancels
+        fed  = FakeFederation(tmp_path)
+        camp = _campaign(tmp_path, stages=_md_only())
+        camp.queue_cancel('t1', 'fed')
+        assert asyncio.run(drain_pending_cancels(
+            fed, camp, clock=lambda: 10.0 ** 12)) == 1
+        assert fed.cancels == [('fed', 't1')]
+        assert camp.detail is None
+
+    def test_a_stuck_entry_does_not_block_the_ones_behind_it(self, tmp_path):
+        from atomic_wm.campaign.runner import drain_pending_cancels
+        fed  = FakeFederation(tmp_path)
+        fed.cancel_errors = [ConnectionError('down')]
+        camp = _campaign(tmp_path, stages=_md_only())
+        camp.queue_cancel('t1', 'fed')
+        camp.queue_cancel('t2', 'fed')
+        assert asyncio.run(drain_pending_cancels(fed, camp)) == 0
+        assert asyncio.run(drain_pending_cancels(fed, camp)) == 2
+        assert fed.cancel_calls == [('fed', 't1'), ('fed', 't2'),
+                                    ('fed', 't1')]
+
+    def test_pending_cancels_survive_a_reload_and_drain(self, tmp_path):
+        from atomic_wm.campaign.runner import drain_pending_cancels
+        fed = FakeFederation(tmp_path, plans={
+            'md': {'outputs': {'md.json': b'{}'},
+                   'polls': [{'state': 'RUNNING'}]}})
+        fed.cancel_errors = [ConnectionError('down')] * 10
+        camp = _campaign(tmp_path, stages=_md_only())
+        _start_and_cancel(fed, camp, _store(tmp_path))
+
+        path = tmp_path / 'state.json'
+        save_campaigns(path, [camp])
+        back = load_campaigns(path)[0]
+        assert back.pending_cancels == camp.pending_cancels
+
+        # still down: the entry stays
+        fed.cancel_errors = [call_error(503, 'replay pending', 'x')]
+        assert asyncio.run(drain_pending_cancels(fed, back)) == 0
+        assert back.pending_cancels
+        # back up: settled
+        assert asyncio.run(drain_pending_cancels(fed, back)) == 1
+        assert back.pending_cancels == []
+        assert fed.cancels == [('sid-a', 'cmp-test-wf-000-md')]
+
+    def test_runners_wake_the_drainer_instead_of_draining(self, tmp_path):
+        # three workflows see the federation come back at the same moment:
+        # none of them retries the pending cancel itself (they used to,
+        # all three at once), each wakes the owner's drainer instead
+        fed = FakeFederation(tmp_path, plans={
+            'md': {'outputs': {'md.json': _envelope('simulation', 1)},
+                   'polls': [{'raise_exc': ConnectionError('down')},
+                             {'state': 'DONE', 'exit_code': 0}]}})
+        fed.cancel_delay = 0.05
+        camp = _campaign(tmp_path, sweep={'temperature': [300, 600, 900]},
+                         stages=_md_only())
+        camp.queue_cancel('cmp-old-wf-000-md', 'fed')
+        wakes = []
+        _run(fed, camp, _store(tmp_path),
+             wake_drainer=lambda: wakes.append(1))
+        assert camp.state == 'DONE'
+        assert fed.cancel_calls == []
+        assert camp.pending_cancels == [{'task_id': 'cmp-old-wf-000-md',
+                                         'dispatcher_sid': 'fed'}]
+        assert len(wakes) == 3
+
+    def test_no_wake_while_the_federation_never_failed(self, tmp_path):
+        fed = FakeFederation(tmp_path, plans={
+            'md': {'outputs': {'md.json': _envelope('simulation', 1)}}})
+        camp  = _campaign(tmp_path, stages=_md_only())
+        wakes = []
+        _run(fed, camp, _store(tmp_path),
+             wake_drainer=lambda: wakes.append(1))
+        assert camp.state == 'DONE'
+        assert wakes == []
+
+    def test_a_cancel_left_pending_wakes_the_drainer(self, tmp_path):
+        fed = FakeFederation(tmp_path, plans={
+            'md': {'outputs': {'md.json': b'{}'},
+                   'polls': [{'state': 'RUNNING'}]}})
+        fed.cancel_errors = [ConnectionError('down')] * 10
+        camp  = _campaign(tmp_path, stages=_md_only())
+        wakes = []
+        _start_and_cancel(fed, camp, _store(tmp_path),
+                          wake_drainer=lambda: wakes.append(1))
+        assert camp.pending_cancels
+        assert wakes == [1]
+
+    def test_a_refused_cancel_is_not_retried_forever(self, tmp_path):
+        from atomic_wm.campaign.runner import drain_pending_cancels
+        fed  = FakeFederation(tmp_path)
+        camp = _campaign(tmp_path, stages=_md_only())
+        camp.queue_cancel('t1', 'fed')
+        fed.cancel_errors = [call_error(400, 'bad', 'x')]
+        assert asyncio.run(drain_pending_cancels(fed, camp)) == 1
+        assert camp.pending_cancels == []
+
+    def test_an_interrupted_stage_is_not_cancelled_by_the_shutdown(
+            self, tmp_path):
+        # shutdown stamps INTERRUPTED before it cancels the driver: no
+        # cancel call then, but the task is queued for the next start
+        from atomic_wm.campaign.state import mark_interrupted
+        fed = FakeFederation(tmp_path, plans={
+            'md': {'outputs': {'md.json': b'{}'},
+                   'polls': [{'state': 'RUNNING'}]}})
+        camp = _campaign(tmp_path, stages=_md_only())
+        wf   = _start_and_cancel(fed, camp, _store(tmp_path),
+                                 before_cancel=lambda: mark_interrupted(camp))
+        assert wf.stages[0].state == 'INTERRUPTED'
+        assert fed.cancel_calls == []
+        assert [e['task_id'] for e in camp.pending_cancels] == \
+               ['cmp-test-wf-000-md']
+
+    def test_a_poll_after_the_stamp_does_not_revive_the_stage(
+            self, tmp_path):
+        # back-to-back polls between the INTERRUPTED stamp and the
+        # runner's cancellation: a RUNNING answer must not turn the stage
+        # RUNNING again, or the cancellation cancels its ORBIT task
+        from atomic_wm.campaign.state import mark_interrupted
+        fed = FakeFederation(tmp_path, plans={
+            'md': {'outputs': {'md.json': b'{}'},
+                   'polls': [{'state': 'RUNNING'}]}})
+        camp   = _campaign(tmp_path, stages=_md_only())
+        wf     = camp.workflows[0]
+        runner = StageRunner(fed, _store(tmp_path), poll_interval=0,
+                             poll_max_interval=0)
+        tid    = 'cmp-test-wf-000-md'
+
+        async def _scenario():
+            task = asyncio.ensure_future(runner.run_workflow(camp, wf))
+            while wf.stages[0].state != RUNNING:
+                await asyncio.sleep(0)
+            mark_interrupted(camp)
+            # the runner stops at its next poll (the poll-loop gate); give
+            # it plenty of loop ticks either way, then cancel what is left
+            for _ in range(200):
+                if task.done():
+                    break
+                await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        asyncio.run(_scenario())
+        assert wf.stages[0].state == 'INTERRUPTED'
+        assert fed.cancel_calls == []
+        assert fed.polls[tid] >= 1
+
+
+class TestShutdownGate:
+    """RULE A in the runner: once the campaign is INTERRUPTED no stage is
+    submitted, and a stage the stop stamped keeps its stamp."""
+
+    def test_no_stage_starts_on_an_interrupted_campaign(self, tmp_path):
+        from atomic_wm.campaign.state import mark_interrupted
+        fed  = FakeFederation(tmp_path)
+        camp = _campaign(tmp_path)
+        wf   = camp.workflows[0]
+        mark_interrupted(camp)
+        runner = StageRunner(fed, _store(tmp_path), poll_interval=0,
+                             poll_max_interval=0)
+        asyncio.run(runner.run_workflow(camp, wf))
+        assert getattr(fed, 'submit_attempts', []) == []
+        assert [st.state for st in wf.stages] == ['INTERRUPTED'] * 2
+        # the record claims no task that was never submitted
+        assert [st.task_id for st in wf.stages] == [None, None]
+        assert wf.state == 'INTERRUPTED'
+        assert camp.pending_cancels == []
+
+    def test_a_submit_retry_after_the_stamp_is_not_sent(self, tmp_path):
+        # the first submit failed in transit (it may have landed), the
+        # stop lands during the back-off: the retry is not sent
+        from atomic_wm.campaign.state import mark_interrupted
+        fed  = FakeFederation(tmp_path, plans={
+            'md': {'outputs': {'md.json': b'{}'},
+                   'submit_errors': [ConnectionError('down')]}})
+        camp = _campaign(tmp_path, stages=_md_only())
+        wf   = camp.workflows[0]
+
+        async def _sleep(_s):
+            mark_interrupted(camp)
+            await asyncio.sleep(0)
+
+        runner = StageRunner(fed, _store(tmp_path), poll_interval=0,
+                             poll_max_interval=0, sleep=_sleep)
+        asyncio.run(runner.run_workflow(camp, wf))
+        assert fed.submit_attempts == ['cmp-test-wf-000-md']
+        assert wf.stages[0].state == 'INTERRUPTED'
+        assert wf.state == 'INTERRUPTED'
+        assert fed.cancel_calls == []
+        # the first try may have landed: queued for the next start
+        assert [e['task_id'] for e in camp.pending_cancels] == \
+               ['cmp-test-wf-000-md']
+
+    def test_a_stage_that_ends_after_the_stamp_stays_interrupted(
+            self, tmp_path):
+        # the task finishes between the stamp and the runner's
+        # cancellation: the stage is not turned DONE, its workflow reads
+        # INTERRUPTED, and no next stage starts
+        from atomic_wm.campaign.state import mark_interrupted
+        fed  = FakeFederation(tmp_path, plans={
+            'md': {'outputs': {'md.json': _envelope('simulation', 1)},
+                   'polls': [{'state': 'RUNNING'}]}})
+        camp   = _campaign(tmp_path)
+        wf     = camp.workflows[0]
+        runner = StageRunner(fed, _store(tmp_path), poll_interval=0,
+                             poll_max_interval=0)
+
+        async def _scenario():
+            task = asyncio.ensure_future(runner.run_workflow(camp, wf))
+            while wf.stages[0].state != RUNNING:
+                await asyncio.sleep(0)
+            mark_interrupted(camp)
+            fed.plans['md']['polls'] = [{'state': 'DONE', 'exit_code': 0}]
+            await task
+
+        asyncio.run(_scenario())
+        assert [st.state for st in wf.stages] == ['INTERRUPTED'] * 2
+        assert wf.state == 'INTERRUPTED'
+        assert len(fed.submits) == 1
+        assert fed.cancel_calls == []
+
+
+class TestRestartQueuesOrphans:
+
+    def test_a_running_stage_found_on_load_is_queued_for_cancel(
+            self, tmp_path):
+        camp  = _campaign(tmp_path)
+        md, train = camp.workflows[0].stages
+        md.state, md.task_id, md.dispatcher_sid = 'DONE', 't-md', 'fed'
+        train.state, train.task_id, train.dispatcher_sid = \
+            'RUNNING', 't-train', 'fed'
+        path = tmp_path / 'state.json'
+        save_campaigns(path, [camp])
+
+        back = load_campaigns(path)[0]
+        assert back.state == 'INTERRUPTED'
+        assert back.pending_cancels == [{'task_id': 't-train',
+                                         'dispatcher_sid': 'fed'}]
+
+    def test_a_stage_without_a_task_queues_nothing(self, tmp_path):
+        camp = _campaign(tmp_path)
+        path = tmp_path / 'state.json'
+        save_campaigns(path, [camp])
+        assert load_campaigns(path)[0].pending_cancels == []
+
+
+# ---------------------------------------------------------------------------
+class TestDeadlinesAfterTheStamp:
+    """RULE A: a stage deadline that passes after the INTERRUPTED stamp
+    neither cancels the ORBIT task nor overwrites the stamp."""
+
+    def _run(self, tmp_path, poll_state, **timeouts):
+        from atomic_wm.campaign.state import INTERRUPTED, mark_interrupted
+
+        fed  = FakeFederation(tmp_path, plans={
+            'md': {'outputs': {'md.json': b'{}'},
+                   'polls': [{'state': poll_state}]}})
+        camp = _campaign(tmp_path, stages=_md_only())
+        wf   = camp.workflows[0]
+        box  = {'t': 1000.0}
+        runner = StageRunner(fed, _store(tmp_path), poll_interval=0,
+                             poll_max_interval=0, clock=lambda: box['t'],
+                             **timeouts)
+
+        async def scen():
+            task = asyncio.ensure_future(runner.run_workflow(camp, wf))
+            while fed.polls.get('cmp-test-wf-000-md', 0) < 2:
+                await asyncio.sleep(0)
+            mark_interrupted(camp)
+            box['t'] += 120                      # past every deadline
+            for _ in range(20):
+                await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        asyncio.run(scen())
+        return fed, wf, INTERRUPTED
+
+    def test_a_stage_timeout_after_the_stamp_cancels_nothing(self, tmp_path):
+        fed, wf, interrupted = self._run(tmp_path, 'RUNNING',
+                                         stage_timeout=60)
+        assert fed.cancel_calls == []
+        assert wf.stages[0].state == interrupted
+
+    def test_a_queue_timeout_after_the_stamp_cancels_nothing(self, tmp_path):
+        fed, wf, interrupted = self._run(tmp_path, 'QUEUED',
+                                         queue_timeout=60)
+        assert fed.cancel_calls == []
+        assert wf.stages[0].state == interrupted
+
+
+def test_a_cancel_is_never_abandoned_untried(tmp_path):
+    # one failure before a long shutdown, then the federation answers: the
+    # first pass after the restart must try the cancel, not drop it
+    from atomic_wm.campaign import runner as R
+
+    fed  = FakeFederation(tmp_path)
+    camp = _campaign(tmp_path)
+    camp.queue_cancel('t1', 'sid-a')
+    camp.note_cancel_failure('t1', 1000.0)
+    asyncio.run(R.drain_pending_cancels(fed, camp,
+                                        clock=lambda: 1000.0 + 4000))
+    assert fed.cancels == [('sid-a', 't1')]
+    assert camp.pending_cancels == []
