@@ -304,8 +304,7 @@ It creates the venv if missing, installs `radical.orbit` and
 `atomic-join` with the rest of the arguments.  Re-running it on a
 prepared venv skips straight to the join.  Knobs: `PYTHON`,
 `ORBIT_SPEC` (a pip spec, a local path, or `none` to skip; defaults to
-`git+https://github.com/radical-cybertools/radical.orbit@$ORBIT_BRANCH`),
-`ORBIT_BRANCH` (default `devel`), `ATOMIC_SPEC`, `ATOMIC_FORCE=1` to reinstall,
+the supported release), `ORBIT_BRANCH` (install that git branch instead), `ATOMIC_SPEC`, `ATOMIC_FORCE=1` to reinstall,
 `ATOMIC_NO_EXEC=1` to only prepare the venv.
 
 > The `cli` extra is what pulls in `requests`.  The base install is

@@ -8,8 +8,8 @@
 Two stages, cut by data size: the raw frame and the denoised dump are a few
 100 kB and may travel through the broker; the ACE descriptors (about 90 MB of
 text per frame) may not, so everything that reads them runs in ``classify``,
-which returns a small JSON document (the envelope of :mod:`.common`; the
-score is ``summary.fraction_phase_b``).
+which returns a small JSON document (the envelope of
+:mod:`atomic_wm.workload.common`; the score is ``summary.fraction_phase_b``).
 
 Like the synthetic tools this module is stdlib only: it runs in the endpoint's
 environment.  The science runs in its own python, see :mod:`.gb_science`.
@@ -26,7 +26,7 @@ The model is trained once and copied to every resource.  Its training depends
 on the number of BLAS threads and on the CPU kernels, so a model trained per
 task or per resource gives different scores for the same frame.
 
-See ``docs/gb_frames.md`` for the recipe.
+See ``README.md`` next to this package for the recipe.
 """
 
 import argparse
@@ -41,7 +41,7 @@ import tempfile
 
 from typing import Any, Dict, List, Optional, Sequence
 
-from . import common
+from atomic_wm.workload import common
 
 TOOL     = 'atomic-gb-frame'
 SYSTEM   = 'gb_sigma11'

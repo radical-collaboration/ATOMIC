@@ -2,7 +2,7 @@
 #
 # bootstrap.sh -- make a machine ready to join the ATOMIC federation, then
 # join it.  One command, on a machine which has nothing but python3 (and
-# git, if radical.orbit is installed from a repository):
+# git, if $ORBIT_BRANCH is set):
 #
 #     ./bootstrap.sh ~/atomic-ve --broker https://r3:8003 --name my_box \
 #                                --mode allocation --software lammps
@@ -18,9 +18,8 @@
 #   PYTHON         interpreter used to create the venv      (default: python3)
 #   ORBIT_SPEC     pip spec for radical.orbit; a local path works too, and
 #                  'none' skips the install entirely
-#                  (default: git+https://github.com/radical-cybertools/
-#                            radical.orbit@$ORBIT_BRANCH)
-#   ORBIT_BRANCH   branch used by the default ORBIT_SPEC    (default: devel)
+#                  (default: the release this package supports)
+#   ORBIT_BRANCH   install radical.orbit from this git branch instead
 #   ATOMIC_SPEC    pip spec for this package
 #                  (default: the directory this script lives in, [cli] extra)
 #   ATOMIC_FORCE   set to 1 to reinstall even when things are present
@@ -34,8 +33,11 @@ set -euo pipefail
 SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 PYTHON="${PYTHON:-python3}"
-ORBIT_BRANCH="${ORBIT_BRANCH:-devel}"
-ORBIT_SPEC="${ORBIT_SPEC:-git+https://github.com/radical-cybertools/radical.orbit@${ORBIT_BRANCH}}"
+if test -n "${ORBIT_BRANCH:-}"; then
+    ORBIT_SPEC="${ORBIT_SPEC:-git+https://github.com/radical-cybertools/radical.orbit@${ORBIT_BRANCH}}"
+else
+    ORBIT_SPEC="${ORBIT_SPEC:-radical.orbit>=0.8,<0.9}"
+fi
 ATOMIC_SPEC="${ATOMIC_SPEC:-${SELF}[cli]}"
 ATOMIC_FORCE="${ATOMIC_FORCE:-0}"
 ATOMIC_NO_EXEC="${ATOMIC_NO_EXEC:-0}"
