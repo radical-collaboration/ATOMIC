@@ -30,15 +30,20 @@ class ProblemError(ValueError):
 
 
 # ---------------------------------------------------------------------------
+# the most frames (or steps) one problem may ask for: a campaign is built
+# and kept in memory and in the state file
+MAX_FRAMES = 10000
+
+
 def _int(doc: Dict[str, Any], key: str, default: Optional[int],
-         minimum: int = 1) -> Optional[int]:
+         minimum: int = 1, maximum: int = MAX_FRAMES) -> Optional[int]:
     value = doc.get(key, default)
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, int) \
-            or value < minimum:
-        raise ProblemError('%s must be an integer >= %d, got %r'
-                           % (key, minimum, value))
+            or not minimum <= value <= maximum:
+        raise ProblemError('%s must be an integer in [%d, %d], got %r'
+                           % (key, minimum, maximum, value))
     return value
 
 
@@ -58,6 +63,9 @@ def _gb_transition(doc: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(steps, list) or not steps or \
             any(isinstance(s, bool) or not isinstance(s, int) for s in steps):
         raise ProblemError('steps must be a non-empty list of integers')
+    if len(steps) > MAX_FRAMES:
+        raise ProblemError('steps: at most %d, got %d'
+                           % (MAX_FRAMES, len(steps)))
     pattern = doc.get('pattern', GB_PATTERN)
     if not isinstance(pattern, str) or '{step}' not in pattern:
         raise ProblemError("pattern must be a string with a '{step}' "
@@ -82,7 +90,8 @@ def _synthetic_steering(doc: Dict[str, Any]) -> Dict[str, Any]:
     if goal is not None:
         aucam['goal_good_frames'] = goal
     return synthetic_submit_body(_int(doc, 'frames', 10),
-                                 _int(doc, 'seed', 0, minimum=0), **aucam)
+                                 _int(doc, 'seed', 0, minimum=0,
+                                      maximum=2 ** 31 - 1), **aucam)
 
 
 PROBLEMS: Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]] = {
@@ -98,7 +107,7 @@ def campaign_body(doc: Any) -> Dict[str, Any]:
     if not isinstance(doc, dict):
         raise ProblemError('a problem is a JSON object')
     kind = doc.get('problem')
-    if kind not in PROBLEMS:
+    if not isinstance(kind, str) or kind not in PROBLEMS:
         raise ProblemError('unknown problem %r (known: %s)'
                            % (kind, ', '.join(sorted(PROBLEMS))))
     body = PROBLEMS[kind](doc)

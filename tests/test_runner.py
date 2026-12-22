@@ -1371,6 +1371,8 @@ class TestSubmitRetry:
         assert stage.state  == 'FAILED'
         assert stage.reason == 'no resource (r.cpu: liveness is lost)'
         assert 'unreachable' in stage.detail
+        # every try was refused: nothing landed, nothing to cancel
+        assert camp.pending_cancels == []
 
     def test_a_409_submit_is_not_retried(self, tmp_path):
         exc = call_error(409, 'no class has an eligible member', 'x')

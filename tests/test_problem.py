@@ -65,6 +65,10 @@ class TestTranslation:
           'budget': 3},                               'unknown key'),
         ({'problem': 'synthetic_steering', 'frames': True}, 'frames'),
         ({'problem': 'synthetic_steering', 'name': ''},     'name'),
+        ({'problem': ['magic']},                      'unknown problem'),
+        ({'problem': 'synthetic_steering', 'frames': 10 ** 8}, 'frames'),
+        ({'problem': 'gb_transition',
+          'steps': list(range(10001))},               'steps'),
     ])
     def test_rejects(self, doc, text):
         with pytest.raises(ProblemError, match=text):

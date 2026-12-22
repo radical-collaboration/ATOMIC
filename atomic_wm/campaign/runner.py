@@ -684,6 +684,7 @@ class StageRunner:
 
         down_since: Optional[float] = None
         interval = RETRY_MIN_INTERVAL
+        landed   = False          # whether a failed try may have landed
         self._live.add(str(stage.task_id))
         while True:
             # a retry included: the first try may have landed, and
@@ -692,15 +693,20 @@ class StageRunner:
             try:
                 resp = await self._fed.submit(task, dict(stage.requirements))
             except Exception as exc:                          # noqa: BLE001
+                # a 4xx answer is a refusal: that try did not land; a 5xx
+                # or a lost connection may have landed it
+                status = getattr(exc, 'status', None) or 0
+                landed = landed or not 400 <= status < 500
                 if not is_transient(exc):
-                    if down_since is None:
-                        # refused at the first try: nothing landed
+                    if not landed:
                         self._live.discard(str(stage.task_id))
                     raise
                 now = self._clock()
                 if down_since is None:
                     down_since = now
                 if now - down_since >= self._budget:
+                    if not landed:
+                        self._live.discard(str(stage.task_id))
                     # a refusal that names its members keeps that reason
                     raise FederationCallError(
                         getattr(exc, 'reason', None) or REASON_NOT_STARTED,
