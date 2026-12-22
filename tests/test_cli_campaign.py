@@ -222,6 +222,50 @@ class TestSubmit:
 
 
 # ---------------------------------------------------------------------------
+class TestSolve:
+
+    def test_solve_passes_the_problem_through(self, client, tmp_path,
+                                              capsys):
+        problem = {'problem': 'gb_transition', 'steps': [63000, 96000],
+                   'goal_frames': 1}
+        path = tmp_path / 'problem.json'
+        path.write_text(json.dumps(problem))
+        client.problem_submit.return_value = {'campaign_id': 'cmp-1234',
+                                              'workflows': []}
+        assert cli.main(['--broker', 'https://x', 'solve', str(path)]) == 0
+        client.problem_submit.assert_called_once_with(problem)
+        client.campaign_submit.assert_not_called()
+        out = capsys.readouterr().out
+        assert 'cmp-1234' in out and 'gb_transition' in out
+
+    def test_solve_waits(self, client, tmp_path, monkeypatch):
+        monkeypatch.setattr(cli.time, 'sleep', lambda _s: None)
+        path = tmp_path / 'problem.json'
+        path.write_text(json.dumps({'problem': 'synthetic_steering'}))
+        client.problem_submit.return_value = {'campaign_id': 'cmp-1234'}
+        client.campaign.side_effect = [_campaign('RUNNING'),
+                                       _campaign('DONE')]
+        assert cli.main(['--broker', 'https://x', 'solve', str(path),
+                         '--wait']) == 0
+        assert client.campaign.call_count == 2
+
+    def test_a_non_object_is_an_error(self, client, tmp_path, capsys):
+        path = tmp_path / 'problem.json'
+        path.write_text('[1, 2]')
+        assert cli.main(['--broker', 'https://x', 'solve', str(path)]) == 1
+        client.problem_submit.assert_not_called()
+        assert 'JSON object' in capsys.readouterr().err
+
+    def test_a_rejected_problem_is_reported(self, client, tmp_path, capsys):
+        path = tmp_path / 'problem.json'
+        path.write_text(json.dumps({'problem': 'magic'}))
+        client.problem_submit.side_effect = ClientError(
+            400, "unknown problem 'magic'")
+        assert cli.main(['--broker', 'https://x', 'solve', str(path)]) == 1
+        assert 'unknown problem' in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
 class TestStatus:
 
     def test_status_prints_a_compact_table(self, client, capsys):

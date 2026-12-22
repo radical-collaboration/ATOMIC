@@ -52,6 +52,7 @@ from fastapi import FastAPI, HTTPException, Request
 from atomic_wm.campaign.planner import PlannerError, SweepPlanner
 from atomic_wm.campaign.runner  import (CampaignRunner, FederationAPI,
                                         FederationCallError,
+                                        FederationTransient,
                                         FederationUnavailable,
                                         DEFAULT_UNREACHABLE_BUDGET,
                                         call_error, describe,
@@ -213,9 +214,30 @@ class _FederationAPI(FederationAPI):
             reason = self._submit_reason(status, detail, data)
             if status == 409:
                 detail = self._submit_detail(detail, data)
+                if self._any_liveness(data):
+                    # a member is merely not live right now -- after a
+                    # broker restart the endpoints reconnect one by one,
+                    # and the one that fits may not be back yet: wait that
+                    # out (unreachable budget) instead of failing.  The
+                    # reason names the members, should the budget run out.
+                    raise FederationTransient(reason, detail, status=status)
             raise FederationCallError(reason, detail or 'HTTP %d' % status,
                                       status=status)
         return data if isinstance(data, dict) else {}
+
+    @classmethod
+    def _any_liveness(cls, data: Any) -> bool:
+        """Whether a 409 blames member liveness for any member.
+
+        ``liveness is lost`` / ``liveness is suspect`` is a state that
+        passes (an endpoint reconnecting after a broker restart), not a
+        mismatch of the requirements: that member may still fit.
+        """
+
+        reasons = cls._member_reasons(data)
+        return any(
+            isinstance(v, str) and v.startswith('liveness is ')
+            for v in reasons.values())
 
     @staticmethod
     def _member_reasons(data: Any) -> Dict[str, Any]:
@@ -614,6 +636,7 @@ class PluginAtomicCampaign(Plugin):
             self._persist()
 
         self.add_route_post('campaigns/{sid}',        self._route_submit)
+        self.add_route_post('problems/{sid}',         self._route_problem)
         self.add_route_get ('campaigns/{sid}',        self._route_list)
         self.add_route_get ('campaign/{sid}/{cid}',   self._route_campaign)
         self.add_route_get ('results/{sid}/{cid}',    self._route_results)
@@ -772,7 +795,29 @@ class PluginAtomicCampaign(Plugin):
         """
 
         await self._session(request)
-        body = await self._body(request)
+        return await self._submit(await self._body(request))
+
+    async def _route_problem(self, request: Request) -> dict:
+        """``POST problems/{sid}`` -- solve a science problem.
+
+        Body: ``{"problem": <kind>, ...}`` (see
+        :mod:`atomic_wm.campaign.problem`).  The Campaign Manager translates
+        it into a campaign submit body and submits that as
+        ``campaigns/{sid}`` would; the answer is the same campaign brief.
+        400 for an unknown kind or a bad problem.
+        """
+
+        from atomic_wm.campaign.problem import ProblemError, campaign_body
+
+        await self._session(request)
+        try:
+            body = campaign_body(await self._body(request))
+        except ProblemError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return await self._submit(body)
+
+    async def _submit(self, body: Dict[str, Any]) -> dict:
+        """Plan and start the campaign of the submit *body*."""
 
         workflow = body.get('workflow')
         if workflow is None:

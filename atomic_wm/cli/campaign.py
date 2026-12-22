@@ -1,6 +1,7 @@
 """``atomic-campaign`` -- submit and inspect ATOMIC campaigns.
 
     atomic-campaign submit SPEC.json --sweep temperature=300,600,900 [--wait]
+    atomic-campaign solve  PROBLEM.json [--wait]
     atomic-campaign status  CID
     atomic-campaign results CID [--json]
     atomic-campaign list
@@ -10,6 +11,9 @@
 or a full campaign request (``{"workflow": …, "sweep": …}`` -- e.g.
 ``examples/campaign_sweep.json``); ``--sweep`` overrides the sweep in the
 file and may be repeated for a multi-parameter (cartesian) sweep.
+``PROBLEM.json`` is a science problem (``{"problem": "gb_transition", …}``,
+see :mod:`atomic_wm.campaign.problem`): the Campaign Manager builds the
+campaign itself.
 
 Everything goes over HTTP to the gateway through :class:`atomic_wm.client
 .Client`; the campaign routes always use the reserved session id ``default``.
@@ -250,6 +254,31 @@ def cmd_submit(client: Any, args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+def cmd_solve(client: Any, args: argparse.Namespace) -> int:
+
+    try:
+        with open(args.problem, encoding='utf-8') as fd:
+            problem = json.load(fd)
+    except (OSError, ValueError) as exc:
+        return _err(str(exc))
+    if not isinstance(problem, dict):
+        return _err('%s: expected a JSON object' % args.problem)
+
+    try:
+        camp = client.problem_submit(problem)
+    except ClientError as exc:
+        return _err(str(exc))
+
+    cid = camp.get('campaign_id')
+    print('campaign %s submitted for problem %s'
+          % (cid, problem.get('problem')))
+    if not args.wait:
+        print('follow with: %s status %s' % (TOOL, cid))
+        return 0
+    return wait_for(client, cid, args)
+
+
+# ---------------------------------------------------------------------------
 def wait_for(client: Any, cid: str, args: argparse.Namespace) -> int:
     """Poll until the campaign is terminal; non-zero exit if it did not pass.
 
@@ -384,6 +413,18 @@ def build_parser() -> argparse.ArgumentParser:
                      help='give up waiting after SEC seconds (exit 3); '
                           '0 (default) waits forever')
     sub.set_defaults(func=cmd_submit)
+
+    sub = subs.add_parser('solve', help='submit a science problem; the '
+                                        'Campaign Manager builds the campaign')
+    sub.add_argument('problem', metavar='PROBLEM.json',
+                     help='{"problem": KIND, ...}')
+    sub.add_argument('--wait', action='store_true',
+                     help='poll until the campaign is finished '
+                          '(exit non-zero if it failed)')
+    sub.add_argument('--timeout', type=float, default=0.0, metavar='SEC',
+                     help='give up waiting after SEC seconds (exit 3); '
+                          '0 (default) waits forever')
+    sub.set_defaults(func=cmd_solve)
 
     sub = subs.add_parser('status', help='show one campaign')
     sub.add_argument('cid', metavar='CID')

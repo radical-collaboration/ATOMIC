@@ -363,6 +363,13 @@ class Client:
         return self.request('POST', self._cmp('campaigns/%s' % DEFAULT_SID),
                             json=body)
 
+    def problem_submit(self, problem: Dict[str, Any]) -> Dict[str, Any]:
+        """``POST /<campaign endpoint>/atomic_campaign/problems/default``:
+        the Campaign Manager builds the campaign that solves *problem*."""
+
+        return self.request('POST', self._cmp('problems/%s' % DEFAULT_SID),
+                            json=problem)
+
     def campaigns(self) -> List[Dict[str, Any]]:
 
         data = self.request('GET', self._cmp('campaigns/%s' % DEFAULT_SID))

@@ -1353,6 +1353,27 @@ class TestSubmitRetry:
         assert camp.pending_cancels == [{'task_id': stage.task_id,
                                          'dispatcher_sid': 'fed'}]
 
+    def test_a_refusal_past_the_budget_keeps_its_reason(self, tmp_path):
+        # a member that never comes back: the stage names it in the end
+        from atomic_wm.campaign.runner import FederationTransient
+        exc = FederationTransient('no resource (r.cpu: liveness is lost)',
+                                  'no resource satisfies requirements',
+                                  status=409)
+        fed = FakeFederation(tmp_path, plans={
+            'md': {'outputs': {'md.json': b'{}'},
+                   'submit_errors': [exc] * 1000}})
+        camp  = _campaign(tmp_path, stages=_md_only())
+        ticks = iter(range(0, 10 ** 6, 10))
+        _run(fed, camp, _store(tmp_path), unreachable_budget=100,
+             clock=lambda: float(next(ticks)),
+             sleep=lambda _s: asyncio.sleep(0))
+        stage = camp.workflows[0].stages[0]
+        assert stage.state  == 'FAILED'
+        assert stage.reason == 'no resource (r.cpu: liveness is lost)'
+        assert 'unreachable' in stage.detail
+        # every try was refused: nothing landed, nothing to cancel
+        assert camp.pending_cancels == []
+
     def test_a_409_submit_is_not_retried(self, tmp_path):
         exc = call_error(409, 'no class has an eligible member', 'x')
         fed = FakeFederation(tmp_path, plans={
