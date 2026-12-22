@@ -6,8 +6,8 @@ shrunk), then is DONE.  Its outputs are the real tools' outputs -- the fake
 runs ``atomic-fake-*`` in-process at submit time (without the padding), so
 scores are exactly what a rehearsal would see.
 
-AuCaM (``src.aucam`` @ 6842888) must be importable -- put the clone on
-PYTHONPATH -- or the module is skipped.
+AuCaM (``aucam`` 0.2) must be importable -- install the ``service`` extra
+-- or the module is skipped.
 
 ``TestTrackAContract`` exercises "a cancelled ``StageRunner.run_workflow``
 cancels its ORBIT task", which the runner provides since the endpoint work.
@@ -24,7 +24,7 @@ from pathlib import Path
 
 import pytest
 
-pytest.importorskip('src.aucam', reason='AuCaM (src.aucam) not importable')
+pytest.importorskip('aucam', reason='AuCaM (aucam) not importable')
 
 from atomic_wm.campaign.aucam_adapter import (                 # noqa: E402
     REASON_LIMIT, AucamCampaignDriver, BigsimController, launch_id,
@@ -493,7 +493,7 @@ class TestCampaign:
         # AuCaM launches a frame, the stop lands k loop iterations later,
         # before the block's first stage: the runner's gate must keep the
         # stage from being submitted (and then cancelled by the shutdown)
-        from src.aucam import campaign as acmp
+        from aucam import campaign as acmp
         from atomic_wm.campaign.state import mark_interrupted
         fed  = TimedFederation(tmp_path)
         fed.slow = lambda t, n: 0.01 if '-f000-' in t else 50.0

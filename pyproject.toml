@@ -4,7 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name            = "atomic-wm"
-description     = "ATOMIC workflow/campaign demo layer on top of radical.orbit"
+description     = "ATOMIC workflow manager: campaigns of atomistic workflows over an ORBIT federation"
+readme          = "README.md"
 requires-python = ">=3.10"
 authors         = [{name = "RADICAL / ATOMIC"}]
 license         = {file = "LICENSE.md"}
@@ -15,25 +16,31 @@ dynamic         = ["version"]
 # with whatever python the target resource provides, so `pip install
 # atomic-wm` on an HPC login node must not need to reach the network.
 # The HTTP client used by the CLI lives in the optional `cli` extra
-# (`requests` is already present in the orbit venv `ve3`).
+# `service` is what the campaign service (`atomic-service`) and the broker
+# need.  orbit is capped: the campaign plugin uses transport helpers which
+# are not public orbit API yet.  aucam needs python >= 3.11.
 dependencies    = []
 
 [project.optional-dependencies]
-cli  = ["requests"]
-test = ["pytest", "flake8"]
+cli     = ["requests"]
+service = ["requests", "radical.orbit>=0.8,<0.9", "aucam>=0.2,<0.3"]
+test    = ["pytest", "flake8"]
+
+[project.urls]
+Homepage = "https://github.com/radical-collaboration/ATOMIC"
 
 [project.scripts]
-# synthetic workload (P3)
+# synthetic workload
 atomic-fake-md          = "atomic_wm.workload.fake_md:main"
 atomic-fake-train       = "atomic_wm.workload.fake_train:main"
 atomic-fake-descriptors = "atomic_wm.workload.fake_descriptors:main"
-# real science workload: one grain-boundary frame (docs/gb_frames.md)
-atomic-gb-frame         = "atomic_wm.workload.gb_frame:main"
-# federation / campaign CLI (P2, P4) -- placeholders until then
+# federation / campaign CLI
 atomic-join             = "atomic_wm.cli.join:main"
 atomic-leave            = "atomic_wm.cli.leave:main"
 atomic-resources        = "atomic_wm.cli.resources:main"
 atomic-campaign         = "atomic_wm.cli.campaign:main"
+# the campaign service: an orbit endpoint hosting the campaign plugin
+atomic-service          = "atomic_wm.cli.service:main"
 
 # The broker-hosted campaign plugin (P4).  plans/03 writes the target as
 # `atomic_wm.plugins.campaign`; we deliberately point at the
