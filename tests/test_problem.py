@@ -1,11 +1,18 @@
 """Science problem -> campaign: the translation and ``POST problems/{sid}``."""
 
+import os
+import sys
+
 import pytest
 
 from atomic_wm.campaign.problem import (GB_PATTERN, ProblemError,
                                         campaign_body)
-from atomic_wm.workload        import gb_frame
 from atomic_wm.workload.frames import synthetic_submit_body
+
+# the grain-boundary workload is a separate package, used from its source tree
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                '..', 'contrib', 'gb_frames'))
+from atomic_gb import gb_frame  # noqa: E402
 
 from test_plugin_campaign import (NS, _close_clients, _fed,  # noqa
                                   _make_plugin, _request)

@@ -10,7 +10,7 @@ broker: the broker only routes and controls.
     {"problem": "synthetic_steering", "frames": 8}
 
 Each kind is translated by the body builder its workload already has
-(:func:`atomic_wm.workload.gb_frame.submit_body`,
+(:func:`atomic_gb.gb_frame.submit_body`,
 :func:`atomic_wm.workload.frames.synthetic_submit_body`), so a campaign
 submitted as a problem is the very campaign the matching spec gives.
 """
@@ -19,7 +19,6 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict, Optional
 
-from atomic_wm.workload        import gb_frame
 from atomic_wm.workload.frames import synthetic_submit_body
 
 # the frame file name of a grain-boundary step, as in the demo frame set
@@ -63,6 +62,12 @@ def _gb_transition(doc: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(pattern, str) or '{step}' not in pattern:
         raise ProblemError("pattern must be a string with a '{step}' "
                            'placeholder')
+    try:
+        # the grain-boundary workload is a separate package (contrib/gb_frames)
+        from atomic_gb import gb_frame
+    except ImportError as e:
+        raise ProblemError('problem gb_transition needs the atomic-gb '
+                           'package (contrib/gb_frames)') from e
     return gb_frame.submit_body(pattern, steps,
                                 cores=_int(doc, 'cores', 4),
                                 goal=_int(doc, 'goal_frames', None))

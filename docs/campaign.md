@@ -115,7 +115,8 @@ solved and let the Campaign Manager build the campaign
 
 The translation lives in the plugin (`atomic_wm/campaign/problem.py`), not
 in the broker, and reuses the workloads' body builders: `gb_transition` is
-`atomic-gb-frame spec` (optional `pattern`, `cores`), `synthetic_steering`
+`atomic-gb-frame spec` (optional `pattern`, `cores`; needs the
+[atomic-gb](../contrib/gb_frames/README.md) package), `synthetic_steering`
 is the synthetic demo body (optional `seed`). The campaign is the one the
 matching spec gives. An unknown `problem`, an unknown key or a bad value
 is a 400.
