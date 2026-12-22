@@ -1,8 +1,8 @@
 """The science half of ``atomic-gb-frame`` -- run by the *science* python.
 
-Executed as a plain script by :mod:`atomic_wm.workload.gb_frame`, in the
+Executed as a plain script by :mod:`atomic_gb.gb_frame`, in the
 environment which holds the ATOMIC classifier package (``atomic``), torch,
-OVITO and scikit-learn.  It must not import ``atomic_wm``: that package lives
+OVITO and scikit-learn.  It must not import ``atomic_gb``: that package lives
 in another environment.  Writes one small JSON document, nothing else.
 """
 

@@ -40,14 +40,14 @@ RADICAL_ORBIT_ENDPOINT_UI_MODULES=atomic_campaign \
     radical-orbit-broker.py --plugins task_dispatcher,federation …
 
 # next to it: a participant with no compute that only hosts the campaigns
-radical-orbit-endpoint.py --name ep_cm --plugins atomic_campaign \
-                          --url https://<broker>:<port>
+atomic-service --broker https://<broker>:<port>
 
 # the CLI then talks to /ep_cm/atomic_campaign/…
 export ATOMIC_CAMPAIGN_ENDPOINT=ep_cm      # or --campaign-endpoint ep_cm
 ```
 
-`ep_cm` never joins the federation. `$ATOMIC_CAMPAIGN_STATE`,
+`atomic-service` runs `radical-orbit-endpoint.py --name ep_cm --plugins
+atomic_campaign` in the foreground. `ep_cm` never joins the federation. `$ATOMIC_CAMPAIGN_STATE`,
 `$ATOMIC_STORE_ROOT` and `$ATOMIC_CAMPAIGN_UNREACHABLE_SEC` are read by the
 `ep_cm` process, and the central store lives on its host.
 

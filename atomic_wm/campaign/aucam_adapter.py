@@ -1,7 +1,7 @@
 """AuCaM adapter: plan and steer an ATOMIC campaign with AuCaM (plan 11, 3.2).
 
-AuCaM (Masha Goliyad's Campaign Manager, ``aucam``, pinned to release
-v0.1.0) decides *what* runs: which frames start, which are cancelled, when
+AuCaM (Masha Goliyad's Campaign Manager, ``aucam`` 0.2, see the
+``service`` extra) decides *what* runs: which frames start, which are cancelled, when
 the campaign has reached its goal or spent its budget.  ATOMIC's
 :class:`~atomic_wm.campaign.runner.StageRunner` still decides *how* a frame
 runs: stage by stage through the federation.  The seam between the two:

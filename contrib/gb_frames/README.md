@@ -6,7 +6,14 @@ classifier). The ACE output is about 90 MB per frame, so it never leaves the
 `classify` task. The score is `summary.fraction_phase_b` in `gb.json`.
 
 The classifier package, its weights and the frames are not part of this
-repository. A resource needs them, and two environments, below
+repository, so this package is not part of the `atomic-wm` release. Install it
+from the repository, next to `atomic-wm`, in the endpoint's environment:
+
+```sh
+pip install . ./contrib/gb_frames
+```
+
+A resource needs the classifier, and two environments, below
 `$ATOMIC_GB_ROOT`, which must be set in the environment of the endpoint
 *before* `atomic-join`:
 

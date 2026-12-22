@@ -1,0 +1,26 @@
+[build-system]
+requires      = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+# Separate from atomic-wm on purpose: it needs the classifier package, which
+# is not published, so it is installed from this repository only.
+[project]
+name            = "atomic-gb"
+description     = "ATOMIC grain-boundary frames workload"
+readme          = "README.md"
+requires-python = ">=3.10"
+authors         = [{name = "RADICAL / ATOMIC"}]
+license         = {text = "MIT"}
+classifiers     = ["License :: OSI Approved :: MIT License",
+                   "Private :: Do Not Upload"]
+dynamic         = ["version"]
+dependencies    = ["atomic-wm"]
+
+[project.scripts]
+atomic-gb-frame = "atomic_gb.gb_frame:main"
+
+[tool.setuptools]
+packages = ["atomic_gb"]
+
+[tool.setuptools.dynamic]
+version = {attr = "atomic_gb.__version__"}
