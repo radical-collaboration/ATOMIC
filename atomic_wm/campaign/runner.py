@@ -701,8 +701,9 @@ class StageRunner:
                 if down_since is None:
                     down_since = now
                 if now - down_since >= self._budget:
+                    # a refusal that names its members keeps that reason
                     raise FederationCallError(
-                        REASON_NOT_STARTED,
+                        getattr(exc, 'reason', None) or REASON_NOT_STARTED,
                         'federation unreachable for %.0f s: %s'
                         % (now - down_since, describe(exc))) from exc
                 log.info('[atomic_campaign] submit of %s deferred: %s',

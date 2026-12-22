@@ -22,6 +22,8 @@
 #   ORBIT_BRANCH   install radical.orbit from this git branch instead
 #   ATOMIC_SPEC    pip spec for this package
 #                  (default: the directory this script lives in, [cli] extra)
+#   ATOMIC_GB      set to 1 to also install the grain-boundary workload
+#                  (contrib/gb_frames, needs the classifier, see its README)
 #   ATOMIC_FORCE   set to 1 to reinstall even when things are present
 #   ATOMIC_NO_EXEC set to 1 to prepare the venv but not run atomic-join
 #
@@ -39,6 +41,7 @@ else
     ORBIT_SPEC="${ORBIT_SPEC:-radical.orbit>=0.8,<0.9}"
 fi
 ATOMIC_SPEC="${ATOMIC_SPEC:-${SELF}[cli]}"
+ATOMIC_GB="${ATOMIC_GB:-0}"
 ATOMIC_FORCE="${ATOMIC_FORCE:-0}"
 ATOMIC_NO_EXEC="${ATOMIC_NO_EXEC:-0}"
 
@@ -133,6 +136,16 @@ fi
 
 test -x "$VENV/bin/atomic-join" \
     || fail "atomic-join was not installed into $VENV"
+
+if test "$ATOMIC_GB" = '1'; then
+    if test -x "$VENV/bin/atomic-gb-frame" && test "$ATOMIC_FORCE" != '1'; then
+        say 'atomic-gb is present'
+    else
+        say "installing atomic-gb from: $SELF/contrib/gb_frames"
+        $PIP install "$SELF/contrib/gb_frames" \
+            || fail "could not install $SELF/contrib/gb_frames"
+    fi
+fi
 
 
 # --------------------------------------------------------------------------

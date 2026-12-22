@@ -214,27 +214,28 @@ class _FederationAPI(FederationAPI):
             reason = self._submit_reason(status, detail, data)
             if status == 409:
                 detail = self._submit_detail(detail, data)
-                if self._only_liveness(data):
-                    # every member is merely not live right now -- after a
-                    # broker restart the endpoints are still reconnecting:
-                    # wait that out (unreachable budget) instead of failing
-                    raise FederationTransient(REASON_NOT_STARTED, detail,
-                                              status=status)
+                if self._any_liveness(data):
+                    # a member is merely not live right now -- after a
+                    # broker restart the endpoints reconnect one by one,
+                    # and the one that fits may not be back yet: wait that
+                    # out (unreachable budget) instead of failing.  The
+                    # reason names the members, should the budget run out.
+                    raise FederationTransient(reason, detail, status=status)
             raise FederationCallError(reason, detail or 'HTTP %d' % status,
                                       status=status)
         return data if isinstance(data, dict) else {}
 
     @classmethod
-    def _only_liveness(cls, data: Any) -> bool:
-        """Whether a 409 blames nothing but member liveness.
+    def _any_liveness(cls, data: Any) -> bool:
+        """Whether a 409 blames member liveness for any member.
 
-        ``liveness is lost`` / ``liveness is suspect`` on every member is a
-        state that passes (an endpoint reconnecting after a broker restart),
-        not a mismatch of the requirements.
+        ``liveness is lost`` / ``liveness is suspect`` is a state that
+        passes (an endpoint reconnecting after a broker restart), not a
+        mismatch of the requirements: that member may still fit.
         """
 
         reasons = cls._member_reasons(data)
-        return bool(reasons) and all(
+        return any(
             isinstance(v, str) and v.startswith('liveness is ')
             for v in reasons.values())
 
