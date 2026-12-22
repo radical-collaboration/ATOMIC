@@ -1348,6 +1348,10 @@ class TestSubmitRetry:
         assert stage.reason == REASON_NOT_STARTED
         assert 'unreachable' in stage.detail
         assert 5 <= len(fed.submit_attempts) <= 15
+        # one of those submits may have landed: its cancel is queued, on
+        # the federation's own dispatcher session (no answer named one)
+        assert camp.pending_cancels == [{'task_id': stage.task_id,
+                                         'dispatcher_sid': 'fed'}]
 
     def test_a_refusal_past_the_budget_keeps_its_reason(self, tmp_path):
         # a member that never comes back: the stage names it in the end
@@ -1367,10 +1371,6 @@ class TestSubmitRetry:
         assert stage.state  == 'FAILED'
         assert stage.reason == 'no resource (r.cpu: liveness is lost)'
         assert 'unreachable' in stage.detail
-        # one of those submits may have landed: its cancel is queued, on
-        # the federation's own dispatcher session (no answer named one)
-        assert camp.pending_cancels == [{'task_id': stage.task_id,
-                                         'dispatcher_sid': 'fed'}]
 
     def test_a_409_submit_is_not_retried(self, tmp_path):
         exc = call_error(409, 'no class has an eligible member', 'x')
